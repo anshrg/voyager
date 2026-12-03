@@ -55,6 +55,7 @@ import {
 import { MAX_BANDS, type CompositeBand } from "./trilogy";
 import { bandBounds, gridMapFor, meshIndices, tileMesh, type GridMap } from "./warp";
 import type { Wcs } from "./wcs";
+import { getPref } from "../prefs";
 
 const MAX_GPU_TILES = 600; // ~150 MB of R32F at 256²
 const NAN_READOUT = "NaN";
@@ -784,6 +785,13 @@ export class Viewer {
     return this.tool === "select" ? "default" : "crosshair";
   }
 
+  /** Cursor over empty image when not dragging: the stylesheet's crosshair
+   *  in Pan (precise readout), the tool's cursor in an editing tool. A pan
+   *  drag shows a closed hand ("grabbing") until release. */
+  private idleCursor(): string {
+    return this.editMode ? this.emptyCursor() : "";
+  }
+
   /** Switch region tool (pan disables editing). */
   setTool(tool: RegionTool): void {
     this.tool = tool;
@@ -798,7 +806,7 @@ export class Viewer {
     // Edit mode can create regions even with no .reg loaded — give it an
     // array to append to.
     if (on && this.regions === null) this.regions = [];
-    this.canvas.style.cursor = on ? this.emptyCursor() : "";
+    this.canvas.style.cursor = this.idleCursor();
     this.drawOverlay();
   }
 
@@ -1032,6 +1040,7 @@ export class Viewer {
       panning = true;
       lastX = e.clientX;
       lastY = e.clientY;
+      this.canvas.style.cursor = "grabbing";
     };
 
     this.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
@@ -1107,9 +1116,15 @@ export class Viewer {
         !e.shiftKey &&
         !e.metaKey &&
         Math.hypot(e.clientX - downX, e.clientY - downY) < 4;
+      const wasPanning = panning;
       panning = false;
       cbDragging = false;
       this.canvas.releasePointerCapture(e.pointerId);
+      if (wasPanning) {
+        // Back from the closed hand to whatever the cursor is now over.
+        const [mx, my] = this.toCanvasPx(e);
+        this.updateHover(mx, my);
+      }
       if (wasClick) {
         const [mx, my] = this.toCanvasPx(e);
         this.pickRegionAt(mx, my, false);
@@ -1170,7 +1185,7 @@ export class Viewer {
       if (!this.pinned) this.callbacks.onReadout({ x: null, y: null, value: "", sky: "" });
       if (this.hoverIndex !== -1) {
         this.hoverIndex = -1;
-        this.canvas.style.cursor = "";
+        this.canvas.style.cursor = this.idleCursor();
         this.drawOverlay();
       }
     });
@@ -1189,9 +1204,17 @@ export class Viewer {
         const factor = Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.002));
         const minScale =
           0.5 * Math.min(this.canvas.width / this.image.nx, this.canvas.height / this.image.ny);
-        // Zoom toward the view center (cx/cy fixed), not the cursor — the user
-        // asked for this; a zoom-to-cursor option is a parked setting.
+        // Default: zoom about the view center (cx/cy fixed). With the
+        // zoomToCursor preference, keep the image point under the cursor fixed:
+        // its device offset from the center maps to a smaller/larger image
+        // offset at the new scale, so shift the center by the difference.
+        const before = getPref("zoomToCursor") ? this.toImage(e) : null;
         this.scale = Math.min(64, Math.max(minScale, this.scale * factor));
+        if (before) {
+          const [ax, ay] = this.toImage(e);
+          this.cx += before[0] - ax;
+          this.cy += before[1] - ay;
+        }
         this.emitCamera();
         this.requestDraw();
       },

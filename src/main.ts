@@ -5,6 +5,7 @@ import {
   getHeader,
   listOpenFiles,
   loadRegionFile,
+  onOpenPreferences,
   onOpenRequest,
   openFits,
   parseCoord,
@@ -47,6 +48,7 @@ import {
 } from "./regionpanel";
 import { RegionProps } from "./regionprops";
 import { RegionTools } from "./regiontools";
+import { PreferencesPanel } from "./prefspanel";
 import { compositeDraw, distinctUnits, initialRgbState, moveRgbBand, renderRgbPanel, type RgbState } from "./rgb";
 
 type ViewTab = "image" | "table" | "header";
@@ -2901,6 +2903,17 @@ function buildUi(): void {
 
 async function init(): Promise<void> {
   buildUi();
+  // Preferences: the native menu item (⌘,) emits an event; the keydown is a
+  // fallback in case the webview sees the shortcut first. While open, the
+  // panel's own capture-phase handler closes it on ⌘, instead.
+  const prefsPanel = new PreferencesPanel(document.body);
+  await onOpenPreferences(() => prefsPanel.open());
+  document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+      e.preventDefault();
+      prefsPanel.open();
+    }
+  });
   // Live open requests (double-click while the app is already running).
   await onOpenRequest((path) => void openPath(path));
   // Files that arrived before this listener existed (launched by double-click),

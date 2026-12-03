@@ -465,6 +465,11 @@ export function listOpenFiles(): Promise<string[]> {
   return invoke<string[]>("list_open_files");
 }
 
+/** Voyager → Preferences… (⌘,) in the native app menu. */
+export function onOpenPreferences(handler: () => void): Promise<UnlistenFn> {
+  return listen<null>("voyager://open-preferences", () => handler());
+}
+
 export function onOpenRequest(handler: (path: string) => void): Promise<UnlistenFn> {
   return listen<string>("voyager://open-request", (e) => handler(e.payload));
 }
