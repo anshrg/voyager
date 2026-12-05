@@ -349,14 +349,15 @@ export function tableColumns(path: string, hdu: number): Promise<TableColumn[]> 
 }
 
 /** Build the sort/filter view; returns the resulting row count. Must be
- *  called before tableRows whenever the sort/filter (or HDU) changes. */
+ *  called before tableRows whenever the sort/filters (or HDU) change.
+ *  Per-column filters are ANDed; an empty list means unfiltered. */
 export async function tableView(
   path: string,
   hdu: number,
   sort: TableSort | null,
-  filter: TableFilter | null,
+  filters: TableFilter[],
 ): Promise<number> {
-  const r = await invoke<{ nrows: number }>("table_view", { path, hdu, sort, filter });
+  const r = await invoke<{ nrows: number }>("table_view", { path, hdu, sort, filters });
   return r.nrows;
 }
 
@@ -443,10 +444,30 @@ export function exportTable(
   return invoke<number>("export_table", { path, hdu, outPath, useView });
 }
 
+/** Export a table as CSV: only `cols` (column indices, in that order),
+ *  through the current sort/filter view when `useView`. Returns rows written. */
+export function exportTableCsv(
+  path: string,
+  hdu: number,
+  outPath: string,
+  cols: number[],
+  useView: boolean,
+): Promise<number> {
+  return invoke<number>("export_table_csv", { path, hdu, outPath, cols, useView });
+}
+
 /** Parse a coordinate string (sexagesimal or decimal degrees) into RA/Dec,
  *  with no WCS involved — for the table probe box on image-less catalogs. */
 export function parseCoord(query: string): Promise<{ ra: number; dec: number }> {
   return invoke<{ ra: number; dec: number }>("parse_coord", { query });
+}
+
+export async function pickCsvSavePath(defaultPath?: string): Promise<string | null> {
+  const selected = await saveDialog({
+    defaultPath,
+    filters: [{ name: "CSV", extensions: ["csv"] }],
+  });
+  return typeof selected === "string" ? selected : null;
 }
 
 export async function pickFitsSavePath(defaultPath?: string): Promise<string | null> {

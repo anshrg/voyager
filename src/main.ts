@@ -1,6 +1,7 @@
 import {
   closeFits,
   exportTable,
+  exportTableCsv,
   getBandInfo,
   getHeader,
   listOpenFiles,
@@ -9,6 +10,7 @@ import {
   openFits,
   parseCoord,
   pickFitsFiles,
+  pickCsvSavePath,
   pickFitsSavePath,
   pickRegionFiles,
   pickRegionSavePath,
@@ -2136,8 +2138,10 @@ async function runMatch(): Promise<void> {
   }
 }
 
-/** Save the active table (through its current sort/filter) as a FITS file. */
-async function exportActiveTable(): Promise<void> {
+/** Save the active table through its current sort/filter: FITS keeps every
+ *  column (bit-exact row copy); CSV writes the visible columns in on-screen
+ *  order. */
+async function exportActiveTable(format: "fits" | "csv"): Promise<void> {
   const frame = activeFrame();
   const readout = must<HTMLElement>("readout");
   if (!frame) return;
@@ -2147,14 +2151,16 @@ async function exportActiveTable(): Promise<void> {
     return;
   }
   const name = displayName(frame.file.path);
-  const suggested = isDerivedPath(frame.file.path)
-    ? `${name}.fits`
-    : `${name.replace(/\.fits?$/i, "")}_table.fits`;
-  const out = await pickFitsSavePath(suggested);
+  const stem = isDerivedPath(frame.file.path) ? name : `${name.replace(/\.fits?$/i, "")}_table`;
+  const out =
+    format === "fits" ? await pickFitsSavePath(`${stem}.fits`) : await pickCsvSavePath(`${stem}.csv`);
   if (!out) return;
   readout.textContent = "exporting…";
   try {
-    const n = await exportTable(frame.file.path, tblHdu, out, true);
+    const n =
+      format === "fits"
+        ? await exportTable(frame.file.path, tblHdu, out, true)
+        : await exportTableCsv(frame.file.path, tblHdu, out, tableView?.visibleColumns() ?? [], true);
     readout.textContent = `exported ${n.toLocaleString()} rows → ${out}`;
   } catch (err) {
     readout.textContent = `export failed: ${String(err)}`;
@@ -2589,10 +2595,33 @@ function buildUi(): void {
   matchBtn.id = "match-btn";
   matchBtn.title = "Crossmatch this catalog against another open catalog by sky position (TOPCAT pair match)";
   matchBtn.addEventListener("click", () => void openMatchPanel());
-  const exportBtn = el("button", "", "Export…");
+  const exportWrap = el("div", "table-cols-wrap");
+  const exportBtn = el("button", "", "Export ▾");
   exportBtn.id = "export-table-btn";
-  exportBtn.title = "Save this table (with the current sort/filter applied) as a FITS file";
-  exportBtn.addEventListener("click", () => void exportActiveTable());
+  exportBtn.title = "Save this table, with the current sort/filter applied";
+  const exportMenu = el("div", "table-cols-menu export-menu");
+  exportMenu.style.display = "none";
+  const exportItem = (label: string, title: string, format: "fits" | "csv"): HTMLButtonElement => {
+    const b = el("button", "menu-item", label);
+    b.title = title;
+    b.addEventListener("click", () => {
+      exportMenu.style.display = "none";
+      void exportActiveTable(format);
+    });
+    return b;
+  };
+  exportMenu.append(
+    exportItem("FITS…", "All columns, bit-exact copy of the rows (current sort/filter)", "fits"),
+    exportItem("CSV…", "Visible columns in on-screen order (current sort/filter)", "csv"),
+  );
+  exportBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    exportMenu.style.display = exportMenu.style.display === "none" ? "" : "none";
+  });
+  document.addEventListener("pointerdown", (e) => {
+    if (!exportWrap.contains(e.target as Node)) exportMenu.style.display = "none";
+  });
+  exportWrap.append(exportBtn, exportMenu);
   const probeBox = el("input", "goto");
   probeBox.id = "probe-box";
   probeBox.placeholder = "Find coord…";
@@ -2613,7 +2642,7 @@ function buildUi(): void {
     posColASel,
     posColBSel,
     matchBtn,
-    exportBtn,
+    exportWrap,
     probeBox,
     probeRadius,
   );
