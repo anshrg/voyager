@@ -12,6 +12,7 @@
 //!   table + expected column/cell/sort JSON, `tests/table_fixtures.rs` checks.
 
 pub mod cache;
+pub mod csv;
 pub mod join;
 pub mod write;
 
@@ -145,6 +146,18 @@ pub struct Column {
     pub sortable: bool,
     #[serde(skip)]
     layout: Layout,
+}
+
+impl Column {
+    /// An unscaled float32 (`E`) column: its values are exactly f32, so text
+    /// output should use the shortest f32 representation (`0.3`, not
+    /// `0.30000001192092896`) — still round-trips bit-exactly as float32.
+    pub fn single_precision(&self) -> bool {
+        matches!(
+            self.layout,
+            Layout::Binary { elem: Elem::F32, scale, zero, .. } if scale == 1.0 && zero == 0.0
+        )
+    }
 }
 
 /// A parsed table bound to its file, ready for cell/page/view reads.

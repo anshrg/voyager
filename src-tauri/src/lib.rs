@@ -995,6 +995,45 @@ async fn export_table(
     Ok(written)
 }
 
+/// Export a table — real or derived — as CSV: only `cols`, in that order
+/// (the frontend's visible columns), mapped through the currently cached
+/// sort/filter view when `use_view`.
+#[tauri::command]
+async fn export_table_csv(
+    path: String,
+    hdu: usize,
+    out_path: String,
+    cols: Vec<usize>,
+    use_view: bool,
+    state: State<'_, AppState>,
+) -> Result<u64, String> {
+    let handle = resolve_table(&state, &path, hdu)?;
+    let view: Option<Vec<u64>> = if use_view {
+        let guard = state.table_view.lock().unwrap();
+        guard
+            .as_ref()
+            .filter(|v| v.path == path && v.hdu == hdu)
+            .and_then(|v| v.order.clone())
+    } else {
+        None
+    };
+    let t0 = Instant::now();
+    let out2 = out_path.clone();
+    let written = tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
+        let t = handle.open()?;
+        table::csv::export_csv(&t, &cols, view.as_deref(), std::path::Path::new(&out_path))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    eprintln!(
+        "[voyager] export_table_csv → {} ({} rows in {:.1} ms)",
+        out2,
+        written,
+        t0.elapsed().as_secs_f64() * 1e3
+    );
+    Ok(written)
+}
+
 #[derive(Serialize)]
 struct HeaderCard {
     key: String,
@@ -1130,6 +1169,7 @@ pub fn run() {
             table_columns_f64,
             xmatch_tables,
             export_table,
+            export_table_csv,
             parse_coord,
             close_fits,
             take_pending_opens,
