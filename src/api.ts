@@ -332,6 +332,8 @@ export type TableCell = number | string | boolean | null;
 
 export interface TablePage {
   rows: TableCell[][];
+  /** Native (file) row index of each returned row. */
+  index: number[];
 }
 
 export interface TableSort {
@@ -342,6 +344,18 @@ export interface TableSort {
 export interface TableFilter {
   col: number;
   query: string;
+}
+
+/** Sky-region filter: rows whose (raCol, decCol) fall inside a circle of
+ *  radius `radiusArcsec` (or a box of half-width `radiusArcsec`, north up)
+ *  around (ra, dec). With no column sort, rows come out nearest first. */
+export interface TableCone {
+  raCol: number;
+  decCol: number;
+  ra: number;
+  dec: number;
+  radiusArcsec: number;
+  shape: "circle" | "box";
 }
 
 export function tableColumns(path: string, hdu: number): Promise<TableColumn[]> {
@@ -356,8 +370,9 @@ export async function tableView(
   hdu: number,
   sort: TableSort | null,
   filters: TableFilter[],
+  cone: TableCone | null = null,
 ): Promise<number> {
-  const r = await invoke<{ nrows: number }>("table_view", { path, hdu, sort, filters });
+  const r = await invoke<{ nrows: number }>("table_view", { path, hdu, sort, filters, cone });
   return r.nrows;
 }
 
@@ -448,14 +463,16 @@ export function xmatchTables(args: {
 }
 
 /** Export a table — real or derived, through the current sort/filter view
- *  when `useView` — as a standalone FITS BINTABLE. Returns rows written. */
+ *  when `useView` — as a standalone FITS BINTABLE: `cols` (indices, in that
+ *  order) or every column when null. Returns rows written. */
 export function exportTable(
   path: string,
   hdu: number,
   outPath: string,
   useView: boolean,
+  cols: number[] | null = null,
 ): Promise<number> {
-  return invoke<number>("export_table", { path, hdu, outPath, useView });
+  return invoke<number>("export_table", { path, hdu, outPath, useView, cols });
 }
 
 /** Export a table as CSV: only `cols` (column indices, in that order),

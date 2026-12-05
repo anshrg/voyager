@@ -5,32 +5,45 @@
 > history lives in `git log`. New feature ideas go to `BACKLOG.md`, durable
 > decisions with rationale to `CLAUDE.md`.
 
-## M4 table polish (#2) + M5 match modes (#10) — branch `issue-2-m4-polish`, awaiting user verification
+## M4 table polish (#2) + M5 match modes (#10) — branch `issue-2-m4-polish` (PR #27), round 2 awaiting user verification
 
-**Table viewer** (`src/render/table.ts`, rewritten):
-- **Filter row**: one input per visible column under the header. Filters are ANDed. The backend `table_view` now takes `filters: Vec<FilterReq>`, and `build_view`/`build_view_from` take `&[FilterSpec]`. Syntax is unchanged: `>x >=x <x <=x =x lo..hi` on numeric columns, anything else is a case-insensitive substring. Esc clears a filter input; "Clear filters" sits in the table bar. Gate: `combined` in expected.json (RA > 150.1 AND FLUX in −0.5..1.5, sorted desc, full row order vs numpy).
-- **Columns**:
-  - Drag a header to reorder (4 px threshold; a plain click still sorts).
-  - Drag a header's right edge to resize; double-click the edge to reset.
-  - "Columns ▾" opens a checklist with search, All/None/Reset. Hiding a column drops its filter.
-  - Layout, sort and filters are kept per `path#hdu` for the session (`TableView.saved`).
-  - `presetHidden()` seeds a table that hasn't loaded yet; one-sided joins use it.
-- **Selection + copy**:
-  - Click selects the row (and still locates it on the image). Shift-click extends, ⌘-click toggles, ↑/↓ move (and locate), ⌘A selects all.
-  - ⌘C copies the clicked cell when one row is selected, otherwise the rows as TSV with a header. ⇧⌘C always copies rows. Values are full precision, capped at 100k rows.
-  - The old reverse-link "highlight" is now just the selection (`.table-row.selected`).
-- **Export ▾** → FITS… (all columns, bit-exact rows, as before) or CSV… (visible columns in on-screen order). The new `table::csv` writes shortest round-trip floats, f32 columns as f32, `True/False`, and empty fields for null. `Column::single_precision()` is new. Gates: `tests/table_csv.rs`; astropy `ascii.read` of the output matched the FITS bit-exactly (checked out-of-band).
-- Sort speed (the last #2 item) was already handled by the column cache.
+Round 1 results (user, 2026-12-05): filters, column menu, matching and per-table memory passed. Drag passed only after a tweak. Copy passed but the user wanted a spreadsheet model. Export failed: they used FITS, which wrote all columns. Everything below is the round-2 state.
 
-**Crossmatch** (`xmatch`, `table::join`, Match panel):
-- `MatchMode` adds `Best2` (best for each B row) and `BestSymmetric` (TOPCAT "best": greedy one-to-one, closest first, ties by (a, b)). Pairs now always come back sorted by (a, sep, b).
-- `JoinType` + `join::build_rows`: 1and2 / all1 / all2 / 1or2 / 1not2 / 2not1. `JoinRow.a` is now `Option<u64>`; B-only rows export a null left side. Row order: A-side rows in A order (pairs grouped under their A row), then unmatched B rows.
-- The `xmatch_tables` command takes `mode` + `join` and returns `matchedA/matchedB/totalB/ncolsA`. The readout shows A and B matched fractions.
-- 1not2 / 2not1 results open with the empty side's columns hidden (they're still in a FITS export).
-- Gates: `best2` + `best_symmetric` in xmatch_expected.json (scripts/gen_xmatch_fixtures.py; **the venv needed scipy**, now installed). Regenerating moved old values only at ≤1e-17 (newer astropy). Join row-building unit tests live in `join.rs`.
-- **Perf on this Mac** (release, `--ignored`): 1M×1M best 0.57–0.67 s, symmetric 0.52 s. That closes #10's open perf item.
+**Table viewer** (`src/render/table.ts`, spreadsheet-style):
+- **Gutter**: two sticky-left columns. `#` is the view position (1-based, like Sheets) and `row` is the native FITS row (0-based, like astropy). The user asked for both; drop one if it feels crowded. `table_rows` now returns `index` (native rows), and `load(path, hdu, totalRows)` sizes the gutter.
+- **Header rows**: names (with the ▲▼/⇅ sort control at the right end), units (shown only if any visible column has one; no longer inline after the name), and the filter row. Each starts with a gutter label: the names row's label selects all names, the units row's selects all units.
+- **Selection** (`Sel` union):
+  - A cell click selects that cell and still locates the row on the image.
+  - Shift-click or shift+arrows select a block; arrows move the cursor.
+  - A gutter click selects whole rows (shift extends, ⌘ toggles).
+  - A header click selects the column (shift extends). A header drag still reorders.
+  - ⌘A selects all; Esc clears the selection, or with nothing selected restores the pre-filter sort.
+- **Copy**: a cell block copies as TSV with no header (⇧⌘C adds the names). Rows, columns and all include the names. The names/units rows copy one line. A single cell copies bare.
+- **No text selection** in the grid (`user-select: none`, plus mousedown `preventDefault` in the header). This fixes the drag feedback being hidden.
+- **Coordinate filter**: Find coord… within [r]″ [○/□] **Filter** → `TableView.setCone`.
+  - Backend: `table_view` takes `cone {raCol, decCol, ra, dec, radiusArcsec, shape}`. `table::cone_distances` gives the separation for rows inside the region (circle = separation ≤ r; box = |offset lon|, |offset lat| ≤ r, as in astropy `spherical_offsets_to`), and NaN for rows outside.
+  - With no column sort, `build_view_from` orders rows nearest first. The previous sort is kept in `sortBeforeCone`; the chip's "↺ previous sort", Esc, or × restores it.
+  - Gate: `cones` in expected.json (2 circles + 1 box: rows, order, separation vs astropy).
+- **Enter** (goto mode) pulses the found row (`revealRow(row, flash)`).
 
-Test data for the checklist: `/private/tmp/claude-503/s/213955877748/scratchpad/m4m5/` (`cat_a_wide.fits` 2000×36 cols, `cat_b_spec.fits` 1500 rows, 1000 within 0.5″ of A). Regenerate with `gen_m4m5.py` next to it. astropy reference at r = 1″: best 1035, best2 1019, symmetric 1011, all 1061, 1not2 (best) 965, 2not1 (best) 492. Filter MAG_F200W `22..24` AND FLUX_03 `>2` → 92 rows.
+**Export ▾**: toggles "Apply sort & filters" and "Visible columns only" (localStorage `voyager.exportUseView` / `voyager.exportVisibleCols`, both default on), then FITS… / CSV….
+- FITS can now write a column subset in any order: `export_view(…, cols)` / `Joined::export(…, select)` repack each field's bytes verbatim (`write::field_span`, `pick_fields`).
+- Gates: `column_subset_export_reorders_and_keeps_values_exact`, `joined_export_column_subset`.
+
+**Other**:
+- A file with no image opens on its first table HDU, in the Table view (`addFrame`).
+- The Match panel is a sectioned form (`xm-*` classes; the RGB dialog keeps `match-*`) with flat selects. The "gradient" was WebKit's native `<select>` styling; `.xm-select` uses `appearance: none` plus a CSS chevron.
+
+**Crossmatch** (round 1, user-passed):
+- `MatchMode` gains `Best2` and `BestSymmetric` (TOPCAT "best": greedy one-to-one, closest first, ties by (a, b)).
+- `JoinType` + `join::build_rows` cover all six joins; `JoinRow.a` is now `Option`.
+- One-sided joins start with the empty side's columns hidden (`presetHidden`).
+- Gates: `best2` and `best_symmetric` in xmatch_expected.json (the venv needed scipy, now installed). Perf: 1M×1M best 0.6 s, symmetric 0.5 s.
+
+**Test data**: `/private/tmp/claude-503/s/213955877748/scratchpad/m4m5/` (`gen_m4m5.py` next to it). astropy references:
+- Match at r = 1″: best 1035, best2 1019, symmetric 1011, all 1061; 1not2 965; 2not1 492.
+- Filter MAG_F200W `22..24` AND FLUX_03 `>2` → 92 rows.
+- Coordinate `150.1 2.2`, r = 60″: circle 189 rows, box 222; nearest is row 193 at 4.192″.
 
 ## RGB reprojection: bands on different pixel grids — branch `rgb-reproject`, awaiting user verification
 
