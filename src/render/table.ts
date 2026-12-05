@@ -62,6 +62,7 @@ export class TableView {
   private columns: TableColumn[] = [];
   private st: TableState = emptyState();
   private readonly saved = new Map<string, TableState>();
+  private readonly pendingHidden = new Map<string, Set<number>>();
   private nrows = 0;
   private message = "";
 
@@ -156,6 +157,12 @@ export class TableView {
     if (this.columns.length > 0) this.render();
   }
 
+  /** Start a table (not loaded yet) with some columns hidden — e.g. the
+   *  empty side of a one-sided crossmatch join. */
+  presetHidden(path: string, hdu: number, cols: number[]): void {
+    this.pendingHidden.set(`${path}#${hdu}`, new Set(cols));
+  }
+
   /** Visible column indices in display order (what CSV export writes). */
   visibleColumns(): number[] {
     return this.st.order.filter((c) => !this.st.hidden.has(c));
@@ -206,11 +213,13 @@ export class TableView {
     if (!st || st.widths.length !== this.columns.length) {
       st = {
         order: this.columns.map((c) => c.index),
-        hidden: new Set(),
+        hidden: new Set([...(this.pendingHidden.get(key) ?? [])].filter((c) => c < this.columns.length)),
         widths: this.columns.map((c) => columnWidth(c)),
         sort: null,
         filters: new Map(),
       };
+      this.pendingHidden.delete(key);
+      if (st.hidden.size >= this.columns.length) st.hidden.clear();
       this.saved.set(key, st);
     }
     this.st = st;

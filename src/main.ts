@@ -31,6 +31,8 @@ import {
   type ScaleMode,
   type TableCell,
   type TableColumn,
+  type XmatchJoin,
+  type XmatchMode,
   type XmatchSummary,
 } from "./api";
 import type { CreatableShape } from "./render/regionlayer";
@@ -2092,6 +2094,29 @@ async function refreshMatchB(): Promise<void> {
   fillMatchColSelects(matchSelsB(), await tableColumns(c.frame.file.path, c.hdu), c.frame.posOverride);
 }
 
+/** TOPCAT pair-match modes: [value, label, tooltip]. */
+const MATCH_MODES = [
+  ["best", "best for each A row", "Each A row pairs with its nearest B row; a B row may repeat (TOPCAT best1)"],
+  ["symmetric", "best, symmetric", "One-to-one: closest pairs first, each row used at most once (TOPCAT best)"],
+  ["best2", "best for each B row", "Each B row pairs with its nearest A row; an A row may repeat (TOPCAT best2)"],
+  ["all", "all matches", "Every A–B pair within the radius"],
+] as const satisfies ReadonlyArray<readonly [XmatchMode, string, string]>;
+
+/** TOPCAT join types: [value, label]. */
+const MATCH_JOINS = [
+  ["1and2", "1 and 2 (matched pairs)"],
+  ["all1", "all from 1"],
+  ["all2", "all from 2"],
+  ["1or2", "1 or 2 (everything)"],
+  ["1not2", "1 not 2 (unmatched A)"],
+  ["2not1", "2 not 1 (unmatched B)"],
+] as const satisfies ReadonlyArray<readonly [XmatchJoin, string]>;
+
+/** A select's value narrowed to one of `options`' keys (else `fallback`). */
+function pickOption<T extends string>(options: ReadonlyArray<readonly [T, ...string[]]>, value: string, fallback: T): T {
+  return options.find((o) => o[0] === value)?.[0] ?? fallback;
+}
+
 async function runMatch(): Promise<void> {
   const statusEl = must<HTMLElement>("match-status");
   const a = matchA;
@@ -2108,6 +2133,7 @@ async function runMatch(): Promise<void> {
     statusEl.textContent = "pick RA and Dec columns for both tables";
     return;
   }
+  const join = pickOption(MATCH_JOINS, must<HTMLSelectElement>("match-join").value, "1and2");
   const runBtn = must<HTMLButtonElement>("match-run-btn");
   runBtn.disabled = true;
   statusEl.textContent = "matching…";
@@ -2122,14 +2148,25 @@ async function runMatch(): Promise<void> {
       raColB: Number(selsB.ra.value),
       decColB: Number(selsB.dec.value),
       radiusArcsec: radius,
-      join: must<HTMLSelectElement>("match-join").value === "all1" ? "all1" : "1and2",
+      mode: pickOption(MATCH_MODES, must<HTMLSelectElement>("match-mode").value, "best"),
+      join,
     });
     must<HTMLElement>("match-panel").style.display = "none";
+    // A one-sided join (1 not 2 / 2 not 1) has nothing in the other side's
+    // columns or Separation: start with them hidden (Columns ▾ restores).
+    const ncol = sum.columns.length;
+    const range = (lo: number, hi: number): number[] => Array.from({ length: hi - lo }, (_, i) => lo + i);
+    if (join === "1not2") tableView?.presetHidden(sum.path, 0, range(sum.ncolsA, ncol));
+    if (join === "2not1") tableView?.presetHidden(sum.path, 0, [...range(0, sum.ncolsA), ncol - 1]);
     await openDerivedFrame(sum);
     const skipped = sum.skippedA + sum.skippedB;
+    const pct = (n: number, d: number): string => (d > 0 ? ` (${((100 * n) / d).toFixed(1)}%)` : "");
     must<HTMLElement>("readout").textContent =
-      `matched ${sum.matched.toLocaleString()} of ${sum.totalA.toLocaleString()} rows` +
-      (sum.medianSepArcsec !== null ? ` (median sep ${sum.medianSepArcsec.toFixed(3)}″)` : "") +
+      `${sum.matched.toLocaleString()} pair${sum.matched === 1 ? "" : "s"}: ` +
+      `A ${sum.matchedA.toLocaleString()}/${sum.totalA.toLocaleString()}${pct(sum.matchedA, sum.totalA)}, ` +
+      `B ${sum.matchedB.toLocaleString()}/${sum.totalB.toLocaleString()}${pct(sum.matchedB, sum.totalB)} matched` +
+      (sum.medianSepArcsec !== null ? `, median sep ${sum.medianSepArcsec.toFixed(3)}″` : "") +
+      ` → ${sum.nrows.toLocaleString()} rows` +
       (skipped > 0 ? ` — skipped ${skipped} row${skipped === 1 ? "" : "s"} with invalid coordinates` : "");
   } catch (err) {
     statusEl.textContent = `match failed: ${String(err)}`;
@@ -2685,21 +2722,27 @@ function buildUi(): void {
   radiusIn.id = "match-radius";
   radiusIn.value = "1";
   radiusIn.title = "Match radius (arcsec)";
+  const modeSel = el("select", "control-select");
+  modeSel.id = "match-mode";
+  for (const [v, label, tip] of MATCH_MODES) {
+    const opt = el("option", "", label);
+    opt.value = v;
+    opt.title = tip;
+    modeSel.append(opt);
+  }
+  modeSel.title = "Which pairs count as matches (TOPCAT pair-match modes)";
   const joinSel = el("select", "control-select");
   joinSel.id = "match-join";
-  for (const [v, label] of [
-    ["1and2", "matched pairs only"],
-    ["all1", "all rows from A"],
-  ] as const) {
+  for (const [v, label] of MATCH_JOINS) {
     const opt = el("option", "", label);
     opt.value = v;
     joinSel.append(opt);
   }
-  joinSel.title = "Join type: keep only matched pairs (1 and 2), or every A row (all from 1)";
+  joinSel.title = "Which rows the result keeps (TOPCAT join types)";
   const mpRun = el("button", "", "Run match");
   mpRun.id = "match-run-btn";
   mpRun.addEventListener("click", () => void runMatch());
-  mpRowOpts.append(el("span", "match-label", "r″:"), radiusIn, joinSel, mpRun);
+  mpRowOpts.append(el("span", "match-label", "r″:"), radiusIn, modeSel, joinSel, mpRun);
   const mpStatus = el("div", "match-status");
   mpStatus.id = "match-status";
   matchPanel.append(mpTitle, mpRowA, mpRowB, mpRowOpts, mpStatus);

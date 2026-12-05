@@ -404,19 +404,32 @@ export function tableColumnsF64(
 export interface XmatchSummary {
   path: string;
   name: string;
-  /** Result row count (matched pairs, plus unmatched A rows for "all1"). */
+  /** Result row count (depends on the join type). */
   nrows: number;
+  /** Matched pairs, and the distinct A / B rows taking part in them. */
   matched: number;
+  matchedA: number;
+  matchedB: number;
   totalA: number;
+  totalB: number;
   skippedA: number;
   skippedB: number;
   medianSepArcsec: number | null;
+  /** Columns are A's (`ncolsA`), then B's, then Separation. */
+  ncolsA: number;
   columns: TableColumn[];
 }
 
-/** Crossmatch two open catalogs by sky position: Best match within
- *  `radiusArcsec`, joined as "1and2" (matched pairs only) or "all1" (every
- *  A row, unmatched right sides null). The result is a derived in-memory
+/** TOPCAT pair-match modes: best for each A row, best for each B row,
+ *  best one-to-one (symmetric), or every pair within the radius. */
+export type XmatchMode = "best" | "best2" | "symmetric" | "all";
+/** TOPCAT join types: 1 and 2, all from 1, all from 2, 1 or 2, 1 not 2,
+ *  2 not 1. */
+export type XmatchJoin = "1and2" | "all1" | "all2" | "1or2" | "1not2" | "2not1";
+
+/** Crossmatch two open catalogs by sky position within `radiusArcsec`
+ *  (TOPCAT pair match: `mode` picks the pairs, `join` which rows to keep;
+ *  an unmatched side's cells are null). The result is a derived in-memory
  *  table served by all the table_* commands under the returned path. */
 export function xmatchTables(args: {
   pathA: string;
@@ -428,7 +441,8 @@ export function xmatchTables(args: {
   raColB: number;
   decColB: number;
   radiusArcsec: number;
-  join: "1and2" | "all1";
+  mode: XmatchMode;
+  join: XmatchJoin;
 }): Promise<XmatchSummary> {
   return invoke<XmatchSummary>("xmatch_tables", { ...args });
 }

@@ -114,6 +114,42 @@ fn crossmatch_matches_astropy() {
                 wb
             );
         }
+
+        // ---- Best for each B row vs the reverse match_to_catalog_sky -------
+        let got = crossmatch(&ra_a, &dec_a, &ra_b, &dec_b, radius_deg, MatchMode::Best2);
+        assert_eq!(got.skipped_a, skipped_a_exp, "{name}: best2 skipped_a");
+        assert_eq!(got.skipped_b, skipped_b_exp, "{name}: best2 skipped_b");
+        let mut want = triples(&sc["best2"]);
+        assert_eq!(got.pairs.len(), want.len(), "{name}: best2-pair count");
+        // Each B row appears once; compare per B row (ties between duplicate
+        // A positions break arbitrarily → compare the A coordinates).
+        let mut got2: Vec<_> = got.pairs.clone();
+        got2.sort_by_key(|p| p.b);
+        want.sort_by_key(|w| w.1);
+        for (g, w) in got2.iter().zip(&want) {
+            assert_eq!(g.b, w.1, "{name}: best2 B row");
+            assert!((g.sep_deg - w.2).abs() < SEP_TOL_DEG, "{name}: best2 sep for B row {}", g.b);
+            let (ga, wa) = (g.a as usize, w.0 as usize);
+            assert!(
+                (ra_a[ga] - ra_a[wa]).abs() < 1e-12 && (dec_a[ga] - dec_a[wa]).abs() < 1e-12,
+                "{name}: best2 A position for B row {}",
+                g.b
+            );
+        }
+
+        // ---- Best symmetric (greedy one-to-one over search_around_sky) -----
+        let got = crossmatch(&ra_a, &dec_a, &ra_b, &dec_b, radius_deg, MatchMode::BestSymmetric);
+        let want = triples(&sc["best_symmetric"]);
+        let got_sym: Vec<(u64, u64)> = got.pairs.iter().map(|p| (p.a, p.b)).collect();
+        let want_sym: Vec<(u64, u64)> = want.iter().map(|w| (w.0, w.1)).collect();
+        assert_eq!(got_sym, want_sym, "{name}: symmetric pairs");
+        for (g, w) in got.pairs.iter().zip(&want) {
+            assert!((g.sep_deg - w.2).abs() < SEP_TOL_DEG, "{name}: symmetric sep");
+        }
+        let mut seen_b: Vec<u64> = got.pairs.iter().map(|p| p.b).collect();
+        seen_b.sort_unstable();
+        seen_b.dedup();
+        assert_eq!(seen_b.len(), got.pairs.len(), "{name}: symmetric is one-to-one");
     }
 }
 
@@ -156,4 +192,15 @@ fn million_by_million_under_two_seconds() {
         "1M x 1M took {:.3} s (target < 2 s)",
         elapsed.as_secs_f64()
     );
+
+    // Symmetric (one-to-one) does more work: every pair + a global sort.
+    let t0 = std::time::Instant::now();
+    let sym = crossmatch(&ra_a, &dec_a, &ra_b, &dec_b, 1.0 / 3600.0, MatchMode::BestSymmetric);
+    let elapsed = t0.elapsed();
+    eprintln!(
+        "1M x 1M symmetric: {} pairs in {:.3} s",
+        sym.pairs.len(),
+        elapsed.as_secs_f64()
+    );
+    assert!(elapsed.as_secs_f64() < 2.0, "symmetric took {:.3} s", elapsed.as_secs_f64());
 }

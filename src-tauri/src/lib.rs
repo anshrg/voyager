@@ -809,22 +809,30 @@ struct XmatchSummary {
     /// Synthetic path addressing the result in every table command.
     path: String,
     name: String,
-    /// Rows in the result (matched pairs, plus unmatched A rows for all1).
+    /// Rows in the result (depends on the join type).
     nrows: u64,
+    /// Matched pairs, and the distinct A / B rows taking part in them.
     matched: u64,
+    matched_a: u64,
+    matched_b: u64,
     total_a: u64,
+    total_b: u64,
     skipped_a: u64,
     skipped_b: u64,
     median_sep_arcsec: Option<f64>,
+    /// The result's columns: A's (`ncols_a` of them), then B's, then
+    /// Separation.
+    ncols_a: usize,
     columns: Vec<table::Column>,
 }
 
-/// Crossmatch two open catalogs by sky position (issue #10 mode 1): Best
-/// match within `radius_arcsec`, joined as `1and2` (matched pairs only) or
-/// `all1` (every A row, unmatched right sides null). The result is a derived
-/// table addressed by the returned synthetic path; all table commands serve
-/// it. Off-thread: reads two whole position columns per side + builds the
-/// k-d tree.
+/// Crossmatch two open catalogs by sky position (issue #10 mode 1), TOPCAT
+/// style. `mode`: `best` (best for each A row), `best2` (best for each B
+/// row), `symmetric` (best, one-to-one), `all` (every pair within the
+/// radius). `join`: `1and2`, `all1`, `all2`, `1or2`, `1not2`, `2not1` (see
+/// `table::join::JoinType`). The result is a derived table addressed by the
+/// returned synthetic path; all table commands serve it. Off-thread: reads
+/// two whole position columns per side + builds the k-d tree.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn xmatch_tables(
@@ -837,6 +845,7 @@ async fn xmatch_tables(
     ra_col_b: usize,
     dec_col_b: usize,
     radius_arcsec: f64,
+    mode: String,
     join: String,
     state: State<'_, AppState>,
 ) -> Result<XmatchSummary, String> {
@@ -846,10 +855,15 @@ async fn xmatch_tables(
     if !(radius_arcsec.is_finite() && radius_arcsec > 0.0) {
         return Err("match radius must be a positive number of arcsec".into());
     }
-    let all1 = match join.as_str() {
-        "1and2" => false,
-        "all1" => true,
-        other => return Err(format!("unknown join type {other:?} (use 1and2 or all1)")),
+    let join_type = table::join::JoinType::parse(&join).ok_or_else(|| {
+        format!("unknown join type {join:?} (use 1and2, all1, all2, 1or2, 1not2 or 2not1)")
+    })?;
+    let match_mode = match mode.as_str() {
+        "best" => xmatch::MatchMode::Best,
+        "best2" => xmatch::MatchMode::Best2,
+        "symmetric" => xmatch::MatchMode::BestSymmetric,
+        "all" => xmatch::MatchMode::All,
+        other => return Err(format!("unknown match mode {other:?} (use best, best2, symmetric or all)")),
     };
     let file_a = lookup(&state, &path_a)?;
     let file_b = lookup(&state, &path_b)?;
@@ -858,7 +872,7 @@ async fn xmatch_tables(
     let cache = state.col_cache.clone();
 
     let t0 = Instant::now();
-    let (rows, matched, total_a, skipped_a, skipped_b, median, col_hits) =
+    let (rows, matched, matched_a, matched_b, total_a, total_b, skipped_a, skipped_b, median, col_hits) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let ta = table::Table::open(&file_a, hdu_a)?;
             let tb = table::Table::open(&file_b, hdu_b)?;
@@ -882,33 +896,24 @@ async fn xmatch_tables(
                 &ra_b,
                 &dec_b,
                 radius_arcsec / 3600.0,
-                xmatch::MatchMode::Best,
+                match_mode,
             );
             let matched = result.pairs.len() as u64;
             let mut seps: Vec<f64> = result.pairs.iter().map(|p| p.sep_deg).collect();
             seps.sort_by(f64::total_cmp);
             let median = (!seps.is_empty()).then(|| seps[seps.len() / 2] * 3600.0);
 
-            let rows: Vec<table::join::JoinRow> = if all1 {
-                // Every A row in native order; Best gives ≤1 pair per A row.
-                let mut by_a: Vec<Option<(u64, f64)>> = vec![None; ta.nrows as usize];
-                for p in &result.pairs {
-                    by_a[p.a as usize] = Some((p.b, p.sep_deg));
-                }
-                (0..ta.nrows)
-                    .map(|a| match by_a[a as usize] {
-                        Some((b, s)) => table::join::JoinRow { a, b: Some(b), sep_deg: Some(s) },
-                        None => table::join::JoinRow { a, b: None, sep_deg: None },
-                    })
-                    .collect()
-            } else {
-                result
-                    .pairs
-                    .iter()
-                    .map(|p| table::join::JoinRow { a: p.a, b: Some(p.b), sep_deg: Some(p.sep_deg) })
-                    .collect()
+            let triples: Vec<(u64, u64, f64)> =
+                result.pairs.iter().map(|p| (p.a, p.b, p.sep_deg)).collect();
+            let rows = table::join::build_rows(&triples, ta.nrows, tb.nrows, join_type);
+            let distinct = |mut v: Vec<u64>| {
+                v.sort_unstable();
+                v.dedup();
+                v.len() as u64
             };
-            Ok((rows, matched, ta.nrows, result.skipped_a as u64, result.skipped_b as u64, median, hits.join("+")))
+            let matched_a = distinct(result.pairs.iter().map(|p| p.a).collect());
+            let matched_b = distinct(result.pairs.iter().map(|p| p.b).collect());
+            Ok((rows, matched, matched_a, matched_b, ta.nrows, tb.nrows, result.skipped_a as u64, result.skipped_b as u64, median, hits.join("+")))
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -926,6 +931,7 @@ async fn xmatch_tables(
         rows,
     });
     let nrows = def.rows.len() as u64;
+    let ncols_a = table::Table::open(&def.left.0, def.left.1)?.columns.len();
     let columns = TableHandle::Derived(def.clone()).open()?.columns().to_vec();
     state.derived.lock().unwrap().insert(path.clone(), def);
     eprintln!(
@@ -942,10 +948,14 @@ async fn xmatch_tables(
         name,
         nrows,
         matched,
+        matched_a,
+        matched_b,
         total_a,
+        total_b,
         skipped_a,
         skipped_b,
         median_sep_arcsec: median,
+        ncols_a,
         columns,
     })
 }

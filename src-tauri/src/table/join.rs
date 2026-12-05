@@ -3,21 +3,103 @@
 //! the two parent tables through their mmaps, so a 1M×1M join materializes
 //! ~24 bytes/row, never the data (design decision #1 + issue #10).
 //!
-//! Join semantics carried by the row list itself: `1 and 2` rows have both
-//! sides; `all from 1` (left join) rows may have `b: None` — right-side
-//! cells and the separation render as `Cell::Null`.
+//! Join semantics are carried by the row list itself (see `build_rows`):
+//! matched rows have both sides; unmatched rows have `a: None` or `b: None`,
+//! and that side's cells plus the separation render as `Cell::Null`.
 
 use super::write::{write_bintable, OutColumn};
 use super::{bin_field_bytes, Cell, ColKind, Column, Elem, Layout, RowSource, Table};
 use std::path::Path;
 
-/// One output row of a join: a left-table row, optionally matched to a
-/// right-table row at `sep_deg` degrees.
+/// One output row of a join: a left and/or right table row, matched at
+/// `sep_deg` degrees when both are present.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JoinRow {
-    pub a: u64,
+    pub a: Option<u64>,
     pub b: Option<u64>,
     pub sep_deg: Option<f64>,
+}
+
+/// Which rows a crossmatch result keeps — TOPCAT's join types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinType {
+    /// `1 and 2`: matched pairs only.
+    And,
+    /// `all from 1`: every A row; unmatched ones with a null right side.
+    All1,
+    /// `all from 2`: every B row; unmatched ones with a null left side.
+    All2,
+    /// `1 or 2`: matched pairs plus every unmatched A and B row.
+    Or,
+    /// `1 not 2`: A rows with no match.
+    Not1,
+    /// `2 not 1`: B rows with no match.
+    Not2,
+}
+
+impl JoinType {
+    pub fn parse(s: &str) -> Option<JoinType> {
+        Some(match s {
+            "1and2" => JoinType::And,
+            "all1" => JoinType::All1,
+            "all2" => JoinType::All2,
+            "1or2" => JoinType::Or,
+            "1not2" => JoinType::Not1,
+            "2not1" => JoinType::Not2,
+            _ => return None,
+        })
+    }
+}
+
+/// Assemble a join's row list from match pairs `(a, b, sep_deg)` (ordered
+/// by A row, as `xmatch::crossmatch` returns them) over catalogs of `n_a`
+/// and `n_b` rows. Order: A-side rows in A order (each A row's pairs
+/// together, or its unmatched row in place), then unmatched B rows in B
+/// order. Pair-only joins keep the pair order.
+pub fn build_rows(pairs: &[(u64, u64, f64)], n_a: u64, n_b: u64, join: JoinType) -> Vec<JoinRow> {
+    let pair_row = |&(a, b, s): &(u64, u64, f64)| JoinRow { a: Some(a), b: Some(b), sep_deg: Some(s) };
+    let mut matched_a = vec![false; n_a as usize];
+    let mut matched_b = vec![false; n_b as usize];
+    for &(a, b, _) in pairs {
+        if let Some(m) = matched_a.get_mut(a as usize) {
+            *m = true;
+        }
+        if let Some(m) = matched_b.get_mut(b as usize) {
+            *m = true;
+        }
+    }
+    let only_a = |a: u64| JoinRow { a: Some(a), b: None, sep_deg: None };
+    let only_b = |b: u64| JoinRow { a: None, b: Some(b), sep_deg: None };
+    let unmatched_b = || (0..n_b).filter(|&b| !matched_b[b as usize]).map(only_b);
+
+    // Every A row in order, pairs grouped under their A row.
+    let all_a = || {
+        let mut out = Vec::with_capacity(n_a as usize + pairs.len());
+        let mut k = 0usize;
+        for a in 0..n_a {
+            let start = k;
+            while k < pairs.len() && pairs[k].0 == a {
+                out.push(pair_row(&pairs[k]));
+                k += 1;
+            }
+            if k == start {
+                out.push(only_a(a));
+            }
+        }
+        out
+    };
+    match join {
+        JoinType::And => pairs.iter().map(pair_row).collect(),
+        JoinType::All1 => all_a(),
+        JoinType::All2 => pairs.iter().map(pair_row).chain(unmatched_b()).collect(),
+        JoinType::Or => {
+            let mut out = all_a();
+            out.extend(unmatched_b());
+            out
+        }
+        JoinType::Not1 => (0..n_a).filter(|&a| !matched_a[a as usize]).map(only_a).collect(),
+        JoinType::Not2 => unmatched_b().collect(),
+    }
 }
 
 /// A joined view over two parent tables. Column layout: all of A's columns,
@@ -45,8 +127,8 @@ impl<'a, 'b, 'r> Joined<'a, 'b, 'r> {
 
     /// Export the join — mapped through `view` when present — as a real FITS
     /// BINTABLE: raw A-row bytes ++ raw B-row bytes ++ big-endian f64
-    /// separation (arcsec). Unmatched right sides are written as a null row
-    /// (NaN floats, zero ints, blank strings) with a NaN separation.
+    /// separation (arcsec). An unmatched side is written as a null row (NaN
+    /// floats, zero ints, blank strings) with a NaN separation.
     pub fn export(
         &self,
         view: Option<&[u64]>,
@@ -56,6 +138,7 @@ impl<'a, 'b, 'r> Joined<'a, 'b, 'r> {
         let left_w = contiguous_width(&self.left)?;
         let right_w = contiguous_width(&self.right)?;
         let row_width = left_w + right_w + 8;
+        let null_left = null_row(&self.left.columns, left_w);
         let null_right = null_row(&self.right.columns, right_w);
 
         let mut cols: Vec<OutColumn> = Vec::with_capacity(self.columns.len());
@@ -88,11 +171,16 @@ impl<'a, 'b, 'r> Joined<'a, 'b, 'r> {
                 .get(i as usize)
                 .ok_or_else(|| format!("join row {i} out of range"))?;
             let mut bytes = Vec::with_capacity(row_width);
-            let a = self
-                .left
-                .row_bytes(jr.a)
-                .ok_or_else(|| format!("left row {} out of range", jr.a))?;
-            bytes.extend_from_slice(&a[..left_w]);
+            match jr.a {
+                Some(a) => {
+                    let ra = self
+                        .left
+                        .row_bytes(a)
+                        .ok_or_else(|| format!("left row {a} out of range"))?;
+                    bytes.extend_from_slice(&ra[..left_w]);
+                }
+                None => bytes.extend_from_slice(&null_left),
+            }
             match jr.b {
                 Some(b) => {
                     let rb = self
@@ -137,7 +225,10 @@ impl<'a, 'b, 'r> RowSource for Joined<'a, 'b, 'r> {
         };
         let n_right = self.right.columns.len();
         if col < self.n_left {
-            self.left.cell(col, jr.a)
+            match jr.a {
+                Some(a) => self.left.cell(col, a),
+                None => Cell::Null,
+            }
         } else if col < self.n_left + n_right {
             match jr.b {
                 Some(b) => self.right.cell(col - self.n_left, b),
@@ -211,7 +302,7 @@ fn contiguous_width(t: &Table) -> Result<usize, String> {
     Ok(w)
 }
 
-/// A right-side row for unmatched left rows: NaN floats, zero ints/logical,
+/// The row bytes for an unmatched side: NaN floats, zero ints/logical,
 /// blank strings.
 fn null_row(cols: &[Column], width: usize) -> Vec<u8> {
     let mut row = vec![0u8; width];
@@ -284,6 +375,44 @@ mod tests {
         };
         let merged = merged_columns(&[mk("SEPARATION")], &[mk("X")]);
         assert_eq!(merged.last().unwrap().name, "Separation_");
+    }
+
+    #[test]
+    fn build_rows_covers_every_join_type() {
+        // A has 4 rows, B has 3. A0–B1 and A2–B1 (B1 shared, as Best allows);
+        // A1, A3, B0, B2 unmatched.
+        let pairs = [(0, 1, 0.1), (2, 1, 0.2)];
+        let ab = |rows: Vec<JoinRow>| -> Vec<(Option<u64>, Option<u64>)> {
+            rows.iter().map(|r| (r.a, r.b)).collect()
+        };
+        let (s, n) = (Some, None);
+        assert_eq!(ab(build_rows(&pairs, 4, 3, JoinType::And)), [(s(0), s(1)), (s(2), s(1))]);
+        assert_eq!(
+            ab(build_rows(&pairs, 4, 3, JoinType::All1)),
+            [(s(0), s(1)), (s(1), n), (s(2), s(1)), (s(3), n)]
+        );
+        assert_eq!(
+            ab(build_rows(&pairs, 4, 3, JoinType::All2)),
+            [(s(0), s(1)), (s(2), s(1)), (n, s(0)), (n, s(2))]
+        );
+        assert_eq!(
+            ab(build_rows(&pairs, 4, 3, JoinType::Or)),
+            [(s(0), s(1)), (s(1), n), (s(2), s(1)), (s(3), n), (n, s(0)), (n, s(2))]
+        );
+        assert_eq!(ab(build_rows(&pairs, 4, 3, JoinType::Not1)), [(s(1), n), (s(3), n)]);
+        assert_eq!(ab(build_rows(&pairs, 4, 3, JoinType::Not2)), [(n, s(0)), (n, s(2))]);
+        // Separations only on matched rows.
+        let or = build_rows(&pairs, 4, 3, JoinType::Or);
+        assert!(or.iter().all(|r| r.sep_deg.is_some() == (r.a.is_some() && r.b.is_some())));
+    }
+
+    #[test]
+    fn all1_groups_multiple_pairs_under_their_a_row() {
+        // All-matches mode: A0 has two partners (ordered by separation).
+        let pairs = [(0, 2, 0.1), (0, 0, 0.3), (1, 1, 0.2)];
+        let rows = build_rows(&pairs, 3, 3, JoinType::All1);
+        let ab: Vec<_> = rows.iter().map(|r| (r.a, r.b)).collect();
+        assert_eq!(ab, [(Some(0), Some(2)), (Some(0), Some(0)), (Some(1), Some(1)), (Some(2), None)]);
     }
 
     #[test]

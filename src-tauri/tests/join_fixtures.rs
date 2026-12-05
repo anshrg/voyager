@@ -30,7 +30,7 @@ fn self_match_rows(t: &Table) -> Vec<JoinRow> {
         .iter()
         .map(|p| {
             assert_eq!(p.a, p.b, "best match is the row itself");
-            JoinRow { a: p.a, b: Some(p.b), sep_deg: Some(p.sep_deg) }
+            JoinRow { a: Some(p.a), b: Some(p.b), sep_deg: Some(p.sep_deg) }
         })
         .collect()
 }
@@ -83,9 +83,9 @@ fn unmatched_left_rows_have_null_right_and_separation() {
     let rows: Vec<JoinRow> = (0..left.nrows)
         .map(|a| {
             if a % 2 == 0 {
-                JoinRow { a, b: Some(a), sep_deg: Some(0.0) }
+                JoinRow { a: Some(a), b: Some(a), sep_deg: Some(0.0) }
             } else {
-                JoinRow { a, b: None, sep_deg: None }
+                JoinRow { a: Some(a), b: None, sep_deg: None }
             }
         })
         .collect();
@@ -114,9 +114,11 @@ fn joined_export_round_trips_through_reader() {
     let file = FitsFile::open(&fixtures().join("sample.fits")).unwrap();
     let left = Table::open(&file, 2).unwrap();
     let right = Table::open(&file, 2).unwrap();
-    // Mixed rows incl. an unmatched one, exported through a reordering view.
+    // Mixed rows incl. an A-only and a B-only row (all1/2not1/1or2 joins),
+    // exported through a reordering view.
     let mut rows = self_match_rows(&left);
-    rows[7] = JoinRow { a: 7, b: None, sep_deg: None };
+    rows[7] = JoinRow { a: Some(7), b: None, sep_deg: None };
+    rows[8] = JoinRow { a: None, b: Some(8), sep_deg: None };
     let j = Joined::new(left, right, &rows);
     let view: Vec<u64> = (0..rows.len() as u64).rev().collect();
 

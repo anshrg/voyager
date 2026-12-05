@@ -35,7 +35,7 @@ def expected_pairs(ra_a, dec_a, ra_b, dec_b, radius_arcsec):
     valid_b = np.flatnonzero(np.isfinite(ra_b) & np.isfinite(dec_b))
     radius = radius_arcsec * u.arcsec
 
-    best, allp = [], []
+    best, best2, allp = [], [], []
     if len(valid_a) and len(valid_b):
         ca = SkyCoord(ra=ra_a[valid_a] * u.deg, dec=dec_a[valid_a] * u.deg)
         cb = SkyCoord(ra=ra_b[valid_b] * u.deg, dec=dec_b[valid_b] * u.deg)
@@ -45,15 +45,34 @@ def expected_pairs(ra_a, dec_a, ra_b, dec_b, radius_arcsec):
             if s <= radius:
                 best.append([int(valid_a[i]), int(valid_b[j]), float(s.deg)])
 
+        # Best match for each B row (TOPCAT best2): the reverse query.
+        idx2, sep2, _ = cb.match_to_catalog_sky(ca)
+        for j, (i, s) in enumerate(zip(idx2, sep2)):
+            if s <= radius:
+                best2.append([int(valid_a[i]), int(valid_b[j]), float(s.deg)])
+
         ia, ib, sep2d, _ = search_around_sky(ca, cb, radius)
         for i, j, s in zip(ia, ib, sep2d):
             allp.append([int(valid_a[i]), int(valid_b[j]), float(s.deg)])
 
     allp.sort()
+    best2.sort()
+    # TOPCAT "Best match, symmetric": greedy one-to-one over all candidate
+    # pairs, closest first, ties broken by (A row, B row).
+    used_a, used_b, sym = set(), set(), []
+    for a, b, s in sorted(allp, key=lambda t: (t[2], t[0], t[1])):
+        if a in used_a or b in used_b:
+            continue
+        used_a.add(a)
+        used_b.add(b)
+        sym.append([a, b, s])
+    sym.sort()
     return {
         "n_valid_a": int(len(valid_a)),
         "n_valid_b": int(len(valid_b)),
         "best": best,
+        "best2": best2,
+        "best_symmetric": sym,
         "all": allp,
     }
 
@@ -174,6 +193,7 @@ def main():
         print(
             f"{s['name']:>14}: {len(s['ra_a'])}x{len(s['ra_b'])} rows, "
             f"r={s['radius_arcsec']}\" -> {len(s['best'])} best, "
+            f"{len(s['best2'])} best2, {len(s['best_symmetric'])} sym, "
             f"{len(s['all'])} all"
         )
         assert s["best"], f"{s['name']}: no best pairs — scenario is vacuous"
