@@ -123,7 +123,7 @@ fn joined_export_round_trips_through_reader() {
     let view: Vec<u64> = (0..rows.len() as u64).rev().collect();
 
     let path = out_path("joined.fits");
-    let n = j.export(Some(&view), Some("XMATCH_TEST"), &path).unwrap();
+    let n = j.export(Some(&view), None, Some("XMATCH_TEST"), &path).unwrap();
     assert_eq!(n as usize, rows.len());
 
     let out_file = FitsFile::open(&path).unwrap();
@@ -151,6 +151,35 @@ fn joined_export_round_trips_through_reader() {
                 c => c,
             };
             assert_eq!(exported.cell(col, out_row), want, "col {col} out-row {out_row}");
+        }
+    }
+}
+
+#[test]
+fn joined_export_column_subset() {
+    let file = FitsFile::open(&fixtures().join("sample.fits")).unwrap();
+    let left = Table::open(&file, 2).unwrap();
+    let right = Table::open(&file, 2).unwrap();
+    let mut rows = self_match_rows(&left);
+    rows[3] = JoinRow { a: None, b: Some(3), sep_deg: None };
+    let j = Joined::new(left, right, &rows);
+    let ncol = j.columns().len();
+    // Separation first, then a right-side column, then a left-side one.
+    let sel = [ncol - 1, ncol - 2, 0];
+    let path = out_path("joined_subset.fits");
+    j.export(None, Some(&sel), None, &path).unwrap();
+    let out_file = FitsFile::open(&path).unwrap();
+    let out = Table::open(&out_file, 1).unwrap();
+    assert_eq!(out.columns.len(), 3);
+    for (k, &c) in sel.iter().enumerate() {
+        assert_eq!(out.columns[k].name, j.columns()[c].name);
+    }
+    for r in 0..out.nrows {
+        // Matched rows compare exactly; the B-only row's left ID exports as 0.
+        assert_eq!(out.cell(1, r), j.cell(sel[1], r), "right col row {r}");
+        if rows[r as usize].a.is_some() {
+            assert_eq!(out.cell(0, r), j.cell(sel[0], r), "sep row {r}");
+            assert_eq!(out.cell(2, r), j.cell(0, r), "left col row {r}");
         }
     }
 }

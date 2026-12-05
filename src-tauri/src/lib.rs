@@ -601,6 +601,18 @@ struct SortReq {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConeReq {
+    ra_col: usize,
+    dec_col: usize,
+    ra: f64,
+    dec: f64,
+    radius_arcsec: f64,
+    /// "circle" or "box".
+    shape: String,
+}
+
+#[derive(serde::Deserialize)]
 struct FilterReq {
     col: usize,
     query: String,
@@ -667,8 +679,29 @@ async fn table_view(
     hdu: usize,
     sort: Option<SortReq>,
     filters: Vec<FilterReq>,
+    cone: Option<ConeReq>,
     state: State<'_, AppState>,
 ) -> Result<ViewResult, String> {
+    let cone = match cone {
+        None => None,
+        Some(c) => {
+            if !(c.radius_arcsec.is_finite() && c.radius_arcsec > 0.0) {
+                return Err("search radius must be a positive number of arcsec".into());
+            }
+            let shape = match c.shape.as_str() {
+                "circle" => table::ConeShape::Circle,
+                "box" => table::ConeShape::Box,
+                other => return Err(format!("unknown region shape {other:?}")),
+            };
+            let spec = table::ConeSpec {
+                ra_deg: c.ra,
+                dec_deg: c.dec,
+                radius_deg: c.radius_arcsec / 3600.0,
+                shape,
+            };
+            Some((spec, c.ra_col, c.dec_col))
+        }
+    };
     let handle = resolve_table(&state, &path, hdu)?;
     let sort = sort.map(|s| table::SortSpec { col: s.col, desc: s.desc });
     // Per-column filters, ANDed; blank queries are no-ops.
@@ -689,7 +722,8 @@ async fn table_view(
             // (see `cached_columns`).
             let mut hits: Vec<&'static str> = Vec::new();
             let mut want: Vec<usize> = Vec::new();
-            for col in sort.iter().map(|s| s.col).chain(filters.iter().map(|f| f.col)) {
+            let cone_cols = cone.iter().flat_map(|c| [c.1, c.2]);
+            for col in sort.iter().map(|s| s.col).chain(filters.iter().map(|f| f.col)).chain(cone_cols) {
                 if !want.contains(&col) {
                     want.push(col);
                 }
@@ -702,12 +736,16 @@ async fn table_view(
                 filters.iter().map(|f| col_cells(f.col)).collect();
             let filter_refs: Vec<&[table::Cell]> =
                 filter_cells.iter().map(|v| v.as_slice()).collect();
+            let cone_dist = cone.map(|(spec, ra_col, dec_col)| {
+                table::cone_distances(&spec, &col_cells(ra_col), &col_cells(dec_col))
+            });
             let order = table::build_view_from(
                 sort,
                 &filters,
                 t.columns(),
                 sort_cells.as_deref().map(|v| v.as_slice()),
                 &filter_refs,
+                cone_dist.as_deref(),
                 t.nrows(),
             );
             let nrows = order.as_ref().map(|v| v.len() as u64).unwrap_or_else(|| t.nrows());
@@ -728,6 +766,8 @@ async fn table_view(
 #[derive(Serialize)]
 struct TablePage {
     rows: Vec<Vec<table::Cell>>,
+    /// Native (file) row index of each returned row.
+    index: Vec<u64>,
 }
 
 /// A window of table rows (`start`..start+count`) mapped through the cached
@@ -746,7 +786,10 @@ fn table_rows(
     let view = guard.as_ref().filter(|v| v.path == path && v.hdu == hdu);
     let order = view.and_then(|v| v.order.as_deref());
     let rows = t.page(order, start, count);
-    Ok(TablePage { rows })
+    let index: Vec<u64> = (start..start + rows.len() as u64)
+        .map(|i| order.map_or(i, |o| o[i as usize]))
+        .collect();
+    Ok(TablePage { rows, index })
 }
 
 #[derive(Serialize)]
@@ -961,13 +1004,15 @@ async fn xmatch_tables(
 }
 
 /// Export a table — real or derived, mapped through the currently cached
-/// sort/filter view when `use_view` — as a standalone FITS BINTABLE.
+/// sort/filter view when `use_view` — as a standalone FITS BINTABLE. `cols`
+/// limits/reorders the columns (`None` = all, in native order).
 #[tauri::command]
 async fn export_table(
     path: String,
     hdu: usize,
     out_path: String,
     use_view: bool,
+    cols: Option<Vec<usize>>,
     state: State<'_, AppState>,
 ) -> Result<u64, String> {
     let handle = resolve_table(&state, &path, hdu)?;
@@ -990,8 +1035,8 @@ async fn export_table(
     let written = tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
         let out = std::path::Path::new(&out_path);
         match handle.open()? {
-            OpenTable::Fits(t) => table::write::export_view(&t, view.as_deref(), extname.as_deref(), out),
-            OpenTable::Joined(j) => j.export(view.as_deref(), extname.as_deref(), out),
+            OpenTable::Fits(t) => table::write::export_view(&t, view.as_deref(), cols.as_deref(), extname.as_deref(), out),
+            OpenTable::Joined(j) => j.export(view.as_deref(), cols.as_deref(), extname.as_deref(), out),
         }
     })
     .await

@@ -7,7 +7,7 @@
 //! matched rows have both sides; unmatched rows have `a: None` or `b: None`,
 //! and that side's cells plus the separation render as `Cell::Null`.
 
-use super::write::{write_bintable, OutColumn};
+use super::write::{check_cols, field_span, pick_fields, write_bintable, OutColumn};
 use super::{bin_field_bytes, Cell, ColKind, Column, Elem, Layout, RowSource, Table};
 use std::path::Path;
 
@@ -127,11 +127,13 @@ impl<'a, 'b, 'r> Joined<'a, 'b, 'r> {
 
     /// Export the join — mapped through `view` when present — as a real FITS
     /// BINTABLE: raw A-row bytes ++ raw B-row bytes ++ big-endian f64
-    /// separation (arcsec). An unmatched side is written as a null row (NaN
+    /// separation (arcsec), or only the `select`ed columns in that order.
+    /// An unmatched side is written as a null row (NaN
     /// floats, zero ints, blank strings) with a NaN separation.
     pub fn export(
         &self,
         view: Option<&[u64]>,
+        select: Option<&[usize]>,
         extname: Option<&str>,
         out_path: &Path,
     ) -> Result<u64, String> {
@@ -164,8 +166,35 @@ impl<'a, 'b, 'r> Joined<'a, 'b, 'r> {
             cols.push(out);
         }
 
+        // Byte span of every output column in the full joined row, for a
+        // column subset/reorder (fields still copied verbatim).
+        let spans: Option<Vec<(usize, usize)>> = match select {
+            None => None,
+            Some(sel) => {
+                check_cols(sel, self.columns.len())?;
+                let n_right = self.right.columns.len();
+                let span = |i: usize| -> (usize, usize) {
+                    if i < self.n_left {
+                        field_span(&self.left.columns[i]).unwrap()
+                    } else if i < self.n_left + n_right {
+                        let (o, w) = field_span(&self.right.columns[i - self.n_left]).unwrap();
+                        (left_w + o, w)
+                    } else {
+                        (left_w + right_w, 8)
+                    }
+                };
+                Some(sel.iter().map(|&i| span(i)).collect())
+            }
+        };
+        let (cols, out_width) = match (select, &spans) {
+            (Some(sel), Some(sp)) => (
+                sel.iter().map(|&i| cols[i].clone()).collect::<Vec<_>>(),
+                sp.iter().map(|s| s.1).sum(),
+            ),
+            _ => (cols, row_width),
+        };
         let nrows = view.map(|v| v.len() as u64).unwrap_or(self.rows.len() as u64);
-        let row_of = |i: u64| -> Result<Vec<u8>, String> {
+        let full_row = |i: u64| -> Result<Vec<u8>, String> {
             let jr = self
                 .rows
                 .get(i as usize)
@@ -195,6 +224,13 @@ impl<'a, 'b, 'r> Joined<'a, 'b, 'r> {
             bytes.extend_from_slice(&sep_arcsec.to_be_bytes());
             Ok(bytes)
         };
+        let row_of = |i: u64| -> Result<Vec<u8>, String> {
+            let bytes = full_row(i)?;
+            match &spans {
+                Some(sp) => pick_fields(&bytes, sp),
+                None => Ok(bytes),
+            }
+        };
         let mut rows: Box<dyn Iterator<Item = Result<Vec<u8>, String>>> = match view {
             Some(v) => Box::new(v.iter().map(|&i| row_of(i))),
             None => Box::new((0..self.rows.len() as u64).map(row_of)),
@@ -203,7 +239,7 @@ impl<'a, 'b, 'r> Joined<'a, 'b, 'r> {
         let file = std::fs::File::create(out_path)
             .map_err(|e| format!("create {}: {e}", out_path.display()))?;
         let mut out = std::io::BufWriter::new(file);
-        let written = write_bintable(&mut out, extname, &cols, row_width, nrows, &mut rows)?;
+        let written = write_bintable(&mut out, extname, &cols, out_width, nrows, &mut rows)?;
         use std::io::Write as _;
         out.flush().map_err(|e| format!("write failed: {e}"))?;
         Ok(written)

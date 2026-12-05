@@ -410,7 +410,7 @@ pub trait RowSource {
         let sort_cells = sort.map(|s| self.extract_column(s.col));
         let filter_cells: Vec<Vec<Cell>> = filters.iter().map(|f| self.extract_column(f.col)).collect();
         let refs: Vec<&[Cell]> = filter_cells.iter().map(|v| v.as_slice()).collect();
-        build_view_from(sort, filters, self.columns(), sort_cells.as_deref(), &refs, self.nrows())
+        build_view_from(sort, filters, self.columns(), sort_cells.as_deref(), &refs, None, self.nrows())
     }
 }
 
@@ -526,15 +526,20 @@ impl<'f> RowSource for Table<'f> {
 /// survives only if it passes **every** filter (TOPCAT-style per-column
 /// filters are ANDed). Returns `None` for the identity view (no sort, no
 /// filter) so huge tables pay nothing.
+///
+/// `cone` (from `cone_distances`) is one more filter: rows with a NaN
+/// distance are dropped. With a cone and no column sort, rows come out
+/// nearest first (ties by row index).
 pub fn build_view_from(
     sort: Option<SortSpec>,
     filters: &[FilterSpec],
     columns: &[Column],
     sort_cells: Option<&[Cell]>,
     filter_cells: &[&[Cell]],
+    cone: Option<&[f64]>,
     nrows: u64,
 ) -> Option<Vec<u64>> {
-    if sort.is_none() && filters.is_empty() {
+    if sort.is_none() && filters.is_empty() && cone.is_none() {
         return None;
     }
     assert_eq!(filters.len(), filter_cells.len(), "one cell column per filter");
@@ -545,17 +550,18 @@ pub fn build_view_from(
         .zip(filter_cells)
         .map(|(f, cells)| (Predicate::parse(f, columns.get(f.col).map(|c| c.kind)), *cells))
         .collect();
-    let mut idx: Vec<u64> = if preds.is_empty() {
-        (0..nrows).collect()
-    } else {
-        (0..nrows)
-            .filter(|&r| {
-                preds
+    let in_cone = |r: u64| cone.is_none_or(|d| d.get(r as usize).is_some_and(|x| !x.is_nan()));
+    let mut idx: Vec<u64> = (0..nrows)
+        .filter(|&r| {
+            in_cone(r)
+                && preds
                     .iter()
                     .all(|(p, cells)| p.matches(cells.get(r as usize).unwrap_or(&null)))
-            })
-            .collect()
-    };
+        })
+        .collect();
+    if let (None, Some(d)) = (sort, cone) {
+        idx.sort_by(|&a, &b| d[a as usize].total_cmp(&d[b as usize]).then(a.cmp(&b)));
+    }
 
     if let (Some(s), Some(cells)) = (sort, sort_cells) {
         let cell_at = |r: u64| cells.get(r as usize).unwrap_or(&null);
@@ -583,6 +589,65 @@ pub fn build_view_from(
     }
 
     Some(idx)
+}
+
+/// Region shape for a coordinate filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConeShape {
+    /// Angular separation ≤ radius.
+    Circle,
+    /// |offset lon| ≤ radius and |offset lat| ≤ radius in a frame centred on
+    /// the point, north up (astropy `spherical_offsets_to`): a square of
+    /// side 2·radius on the sky.
+    Box,
+}
+
+/// A sky-region filter around (`ra_deg`, `dec_deg`).
+#[derive(Debug, Clone, Copy)]
+pub struct ConeSpec {
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    pub radius_deg: f64,
+    pub shape: ConeShape,
+}
+
+/// Per-row angular separation (deg) from the cone centre for rows inside
+/// the region; NaN for rows outside it or with invalid coordinates.
+pub fn cone_distances(spec: &ConeSpec, ra: &[Cell], dec: &[Cell]) -> Vec<f64> {
+    let d2r = std::f64::consts::PI / 180.0;
+    let unit = |ra: f64, dec: f64| {
+        let (sr, cr) = (ra * d2r).sin_cos();
+        let (sd, cd) = (dec * d2r).sin_cos();
+        [cd * cr, cd * sr, sd]
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    // Offset frame: x toward the centre, y east, z north.
+    let x = unit(spec.ra_deg, spec.dec_deg);
+    let (sr, cr) = (spec.ra_deg * d2r).sin_cos();
+    let y = [-sr, cr, 0.0];
+    let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+    ra.iter()
+        .zip(dec)
+        .map(|(r, d)| {
+            let (r, d) = (r.as_f64(), d.as_f64());
+            if !r.is_finite() || !d.is_finite() {
+                return f64::NAN;
+            }
+            let p = unit(r, d);
+            let (px, py, pz) = (dot(p, x), dot(p, y), dot(p, z));
+            // atan2 form: accurate at tiny and large separations alike.
+            let sep = (py.hypot(pz)).atan2(px) / d2r;
+            let inside = match spec.shape {
+                ConeShape::Circle => sep <= spec.radius_deg,
+                ConeShape::Box => {
+                    let lon = py.atan2(px) / d2r;
+                    let lat = pz.clamp(-1.0, 1.0).asin() / d2r;
+                    lon.abs() <= spec.radius_deg && lat.abs() <= spec.radius_deg
+                }
+            };
+            if inside { sep } else { f64::NAN }
+        })
+        .collect()
 }
 
 /// Sort comparator putting NaN last regardless of direction (reversal of the

@@ -5,7 +5,9 @@
 //!   scripts/venv/bin/python scripts/gen_fixtures.py
 
 use voyager_lib::fits::FitsFile;
-use voyager_lib::table::{Cell, FilterSpec, RowSource, SortSpec, Table};
+use voyager_lib::table::{
+    build_view_from, cone_distances, Cell, ConeShape, ConeSpec, FilterSpec, RowSource, SortSpec, Table,
+};
 use serde_json::Value as Json;
 use std::path::PathBuf;
 
@@ -100,6 +102,28 @@ fn table_columns_cells_sort_filter_match_astropy() {
                 "hdu {hdu} filter {:?} count",
                 f["query"]
             );
+        }
+
+        // Coordinate filter: membership and nearest-first order vs astropy.
+        for cone in chk.get("cones").and_then(|c| c.as_array()).into_iter().flatten() {
+            let spec = ConeSpec {
+                ra_deg: cone["ra"].as_f64().unwrap(),
+                dec_deg: cone["dec"].as_f64().unwrap(),
+                radius_deg: cone["radius_arcsec"].as_f64().unwrap() / 3600.0,
+                shape: if cone["shape"] == "box" { ConeShape::Box } else { ConeShape::Circle },
+            };
+            let (ra, dec) = (table.extract_column(1), table.extract_column(2));
+            let dist = cone_distances(&spec, &ra, &dec);
+            let view = build_view_from(None, &[], &table.columns, None, &[], Some(&dist), table.nrows)
+                .expect("cone view");
+            let rows: Vec<u64> =
+                cone["rows"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+            assert!(!rows.is_empty(), "cone check is vacuous");
+            assert_eq!(view, rows, "hdu {hdu} cone {} {}", cone["shape"], cone["radius_arcsec"]);
+            for (r, want) in rows.iter().zip(cone["sep_deg"].as_array().unwrap()) {
+                let got = dist[*r as usize];
+                assert!((got - want.as_f64().unwrap()).abs() < 1e-6 / 3600.0, "sep row {r}");
+            }
         }
 
         // Per-column filters are ANDed, then sorted: the full row order must

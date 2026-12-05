@@ -11,7 +11,7 @@
 //! TTYPE/TFORM/TUNIT/TSCAL/TZERO cards are carried over. TNULL/TDISP aren't
 //! parsed by the reader yet, so they aren't carried either (same BACKLOG).
 
-use super::{Column, Layout, Table};
+use super::{bin_field_bytes, Column, Layout, Table};
 use std::io::Write;
 use std::path::Path;
 
@@ -119,12 +119,47 @@ pub fn write_bintable(
     Ok(written)
 }
 
+/// A column's byte span `(offset, width)` within a BINTABLE row.
+pub(crate) fn field_span(c: &Column) -> Option<(usize, usize)> {
+    match &c.layout {
+        Layout::Binary { offset, elem, repeat, .. } => {
+            Some((*offset, bin_field_bytes(&c.tform, *elem, *repeat)))
+        }
+        Layout::Ascii { .. } => None,
+    }
+}
+
+/// Re-pack rows down to the fields at `spans` (in that order): a column
+/// subset/reorder that still copies each field's bytes verbatim.
+pub(crate) fn pick_fields(row: &[u8], spans: &[(usize, usize)]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(spans.iter().map(|s| s.1).sum());
+    for &(off, w) in spans {
+        out.extend_from_slice(
+            row.get(off..off + w)
+                .ok_or_else(|| "field past the end of its row".to_string())?,
+        );
+    }
+    Ok(out)
+}
+
+/// Validate a requested column subset against `ncols`.
+pub(crate) fn check_cols(cols: &[usize], ncols: usize) -> Result<(), String> {
+    if cols.is_empty() {
+        return Err("no columns to export".to_string());
+    }
+    match cols.iter().find(|&&c| c >= ncols) {
+        Some(c) => Err(format!("column {c} out of range")),
+        None => Ok(()),
+    }
+}
+
 /// Export a table's rows — mapped through `view` (a row-index permutation,
 /// `None` = native order) — as a new FITS file at `out_path`. Returns the
 /// number of rows written.
 pub fn export_view(
     table: &Table,
     view: Option<&[u64]>,
+    cols: Option<&[usize]>,
     extname: Option<&str>,
     out_path: &Path,
 ) -> Result<u64, String> {
@@ -136,24 +171,41 @@ pub fn export_view(
     {
         return Err("exporting ASCII tables is not supported yet".to_string());
     }
-    let cols: Vec<OutColumn> = table.columns.iter().map(OutColumn::from_column).collect();
     let nrows = view.map(|v| v.len() as u64).unwrap_or(table.nrows);
+    // A column subset re-packs each row from the chosen fields.
+    let (out_cols, spans, row_width): (Vec<OutColumn>, Option<Vec<(usize, usize)>>, usize) = match cols {
+        None => (
+            table.columns.iter().map(OutColumn::from_column).collect(),
+            None,
+            table.row_width,
+        ),
+        Some(cols) => {
+            check_cols(cols, table.columns.len())?;
+            let spans: Vec<(usize, usize)> =
+                cols.iter().map(|&c| field_span(&table.columns[c]).unwrap()).collect();
+            let w = spans.iter().map(|s| s.1).sum();
+            (cols.iter().map(|&c| OutColumn::from_column(&table.columns[c])).collect(), Some(spans), w)
+        }
+    };
 
     let row_of = |r: u64| -> Result<Vec<u8>, String> {
-        table
+        let bytes = table
             .row_bytes(r)
-            .map(|b| b.to_vec())
-            .ok_or_else(|| format!("row {r} out of range (file truncated?)"))
+            .ok_or_else(|| format!("row {r} out of range (file truncated?)"))?;
+        match &spans {
+            Some(sp) => pick_fields(bytes, sp),
+            None => Ok(bytes.to_vec()),
+        }
     };
     let mut rows: Box<dyn Iterator<Item = Result<Vec<u8>, String>>> = match view {
-        Some(v) => Box::new(v.iter().map(move |&r| row_of(r))),
-        None => Box::new((0..table.nrows).map(move |r| row_of(r))),
+        Some(v) => Box::new(v.iter().map(|&r| row_of(r))),
+        None => Box::new((0..table.nrows).map(&row_of)),
     };
 
     let file = std::fs::File::create(out_path)
         .map_err(|e| format!("create {}: {e}", out_path.display()))?;
     let mut out = std::io::BufWriter::new(file);
-    let written = write_bintable(&mut out, extname, &cols, table.row_width, nrows, &mut rows)?;
+    let written = write_bintable(&mut out, extname, &out_cols, row_width, nrows, &mut rows)?;
     out.flush().map_err(|e| format!("write failed: {e}"))?;
     Ok(written)
 }
