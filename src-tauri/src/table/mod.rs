@@ -389,20 +389,15 @@ pub trait RowSource {
         cols.iter().map(|&c| self.column_f64(c)).collect()
     }
 
-    /// Build a row-index view for the given sort/filter, reading cells
-    /// straight from the source. Thin wrapper over `build_view_from` (the
-    /// cached-column path) so the astropy fixtures gate both identically.
-    fn build_view(&self, sort: Option<SortSpec>, filter: Option<FilterSpec>) -> Option<Vec<u64>> {
+    /// Build a row-index view for the given sort and filters (ANDed),
+    /// reading cells straight from the source. Thin wrapper over
+    /// `build_view_from` (the cached-column path) so the astropy fixtures
+    /// gate both identically.
+    fn build_view(&self, sort: Option<SortSpec>, filters: &[FilterSpec]) -> Option<Vec<u64>> {
         let sort_cells = sort.map(|s| self.extract_column(s.col));
-        let filter_cells = filter.as_ref().map(|f| self.extract_column(f.col));
-        build_view_from(
-            sort,
-            filter,
-            self.columns(),
-            sort_cells.as_deref(),
-            filter_cells.as_deref(),
-            self.nrows(),
-        )
+        let filter_cells: Vec<Vec<Cell>> = filters.iter().map(|f| self.extract_column(f.col)).collect();
+        let refs: Vec<&[Cell]> = filter_cells.iter().map(|v| v.as_slice()).collect();
+        build_view_from(sort, filters, self.columns(), sort_cells.as_deref(), &refs, self.nrows())
     }
 }
 
@@ -512,31 +507,41 @@ impl<'f> RowSource for Table<'f> {
     }
 }
 
-/// Build a row-index view from already-materialized sort/filter columns
-/// (`sort_cells`/`filter_cells` must be full native-order columns when the
-/// corresponding spec is present). Returns `None` for the identity view
-/// (no sort, no filter) so huge tables pay nothing.
+/// Build a row-index view from already-materialized sort/filter columns.
+/// `sort_cells` must be the full native-order sort column when `sort` is
+/// present, and `filter_cells[i]` the full column for `filters[i]`. A row
+/// survives only if it passes **every** filter (TOPCAT-style per-column
+/// filters are ANDed). Returns `None` for the identity view (no sort, no
+/// filter) so huge tables pay nothing.
 pub fn build_view_from(
     sort: Option<SortSpec>,
-    filter: Option<FilterSpec>,
+    filters: &[FilterSpec],
     columns: &[Column],
     sort_cells: Option<&[Cell]>,
-    filter_cells: Option<&[Cell]>,
+    filter_cells: &[&[Cell]],
     nrows: u64,
 ) -> Option<Vec<u64>> {
-    if sort.is_none() && filter.is_none() {
+    if sort.is_none() && filters.is_empty() {
         return None;
     }
+    assert_eq!(filters.len(), filter_cells.len(), "one cell column per filter");
     let null = Cell::Null;
     // Start from the filtered set (or all rows).
-    let mut idx: Vec<u64> = match (&filter, filter_cells) {
-        (Some(f), Some(cells)) => {
-            let pred = Predicate::parse(f, columns.get(f.col).map(|c| c.kind));
-            (0..nrows)
-                .filter(|&r| pred.matches(cells.get(r as usize).unwrap_or(&null)))
-                .collect()
-        }
-        _ => (0..nrows).collect(),
+    let preds: Vec<(Predicate, &[Cell])> = filters
+        .iter()
+        .zip(filter_cells)
+        .map(|(f, cells)| (Predicate::parse(f, columns.get(f.col).map(|c| c.kind)), *cells))
+        .collect();
+    let mut idx: Vec<u64> = if preds.is_empty() {
+        (0..nrows).collect()
+    } else {
+        (0..nrows)
+            .filter(|&r| {
+                preds
+                    .iter()
+                    .all(|(p, cells)| p.matches(cells.get(r as usize).unwrap_or(&null)))
+            })
+            .collect()
     };
 
     if let (Some(s), Some(cells)) = (sort, sort_cells) {

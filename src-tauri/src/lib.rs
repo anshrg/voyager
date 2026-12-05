@@ -666,14 +666,17 @@ async fn table_view(
     path: String,
     hdu: usize,
     sort: Option<SortReq>,
-    filter: Option<FilterReq>,
+    filters: Vec<FilterReq>,
     state: State<'_, AppState>,
 ) -> Result<ViewResult, String> {
     let handle = resolve_table(&state, &path, hdu)?;
     let sort = sort.map(|s| table::SortSpec { col: s.col, desc: s.desc });
-    let filter = filter
+    // Per-column filters, ANDed; blank queries are no-ops.
+    let filters: Vec<table::FilterSpec> = filters
+        .into_iter()
         .filter(|f| !f.query.trim().is_empty())
-        .map(|f| table::FilterSpec { col: f.col, query: f.query });
+        .map(|f| table::FilterSpec { col: f.col, query: f.query })
+        .collect();
 
     let path2 = path.clone();
     let cache = state.col_cache.clone();
@@ -686,25 +689,25 @@ async fn table_view(
             // (see `cached_columns`).
             let mut hits: Vec<&'static str> = Vec::new();
             let mut want: Vec<usize> = Vec::new();
-            if let Some(s) = sort {
-                want.push(s.col);
-            }
-            if let Some(f) = &filter {
-                if !want.contains(&f.col) {
-                    want.push(f.col);
+            for col in sort.iter().map(|s| s.col).chain(filters.iter().map(|f| f.col)) {
+                if !want.contains(&col) {
+                    want.push(col);
                 }
             }
             let got = cached_columns(&cache, &t, &path, hdu, &want, &mut hits);
             let col_cells =
                 |col: usize| got[want.iter().position(|&c| c == col).unwrap()].clone();
             let sort_cells = sort.map(|s| col_cells(s.col));
-            let filter_cells = filter.as_ref().map(|f| col_cells(f.col));
+            let filter_cells: Vec<Arc<Vec<table::Cell>>> =
+                filters.iter().map(|f| col_cells(f.col)).collect();
+            let filter_refs: Vec<&[table::Cell]> =
+                filter_cells.iter().map(|v| v.as_slice()).collect();
             let order = table::build_view_from(
                 sort,
-                filter,
+                &filters,
                 t.columns(),
                 sort_cells.as_deref().map(|v| v.as_slice()),
-                filter_cells.as_deref().map(|v| v.as_slice()),
+                &filter_refs,
                 t.nrows(),
             );
             let nrows = order.as_ref().map(|v| v.len() as u64).unwrap_or_else(|| t.nrows());

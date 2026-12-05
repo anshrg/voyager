@@ -321,6 +321,22 @@ def expectations(hdul: fits.HDUList, path: Path) -> dict:
             {"col": 4, "query": "src_001", "count": sum(1 for n in names if "src_001" in n.lower())},
             {"col": 1, "query": ">150.1", "count": int(np.sum(ra > 150.1))},
         ],
+        # Per-column filters are ANDed (TOPCAT header-filter row): RA > 150.1
+        # and FLUX in [-0.5, 1.5], sorted by FLUX descending → full row order.
+        "combined": {
+            "filters": [
+                {"col": 1, "query": ">150.1"},
+                {"col": 3, "query": "-0.5..1.5"},
+            ],
+            "sort": {"col": 3, "desc": True},
+            "rows": [
+                int(i)
+                for i in np.argsort(
+                    np.where((ra > 150.1) & (flux >= -0.5) & (flux <= 1.5), flux, np.nan),
+                    kind="stable",
+                )[: int(np.sum((ra > 150.1) & (flux >= -0.5) & (flux <= 1.5)))][::-1]
+            ],
+        },
     }
 
     at = hdul[6].data

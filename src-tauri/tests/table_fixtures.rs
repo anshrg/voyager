@@ -83,7 +83,7 @@ fn table_columns_cells_sort_filter_match_astropy() {
             col: sort["col"].as_u64().unwrap() as usize,
             desc: sort["desc"].as_bool().unwrap(),
         };
-        let view = table.build_view(Some(spec), None).expect("sort produces a view");
+        let view = table.build_view(Some(spec), &[]).expect("sort produces a view");
         let top: Vec<u64> = sort["top"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
         assert_eq!(&view[..top.len()], &top[..], "hdu {hdu} sort order (first {})", top.len());
 
@@ -93,13 +93,36 @@ fn table_columns_cells_sort_filter_match_astropy() {
                 col: f["col"].as_u64().unwrap() as usize,
                 query: f["query"].as_str().unwrap().to_string(),
             };
-            let view = table.build_view(None, Some(spec)).expect("filter produces a view");
+            let view = table.build_view(None, &[spec]).expect("filter produces a view");
             assert_eq!(
                 view.len() as u64,
                 f["count"].as_u64().unwrap(),
                 "hdu {hdu} filter {:?} count",
                 f["query"]
             );
+        }
+
+        // Per-column filters are ANDed, then sorted: the full row order must
+        // match numpy's mask + argsort.
+        if let Some(comb) = chk.get("combined") {
+            let filters: Vec<FilterSpec> = comb["filters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| FilterSpec {
+                    col: f["col"].as_u64().unwrap() as usize,
+                    query: f["query"].as_str().unwrap().to_string(),
+                })
+                .collect();
+            let spec = SortSpec {
+                col: comb["sort"]["col"].as_u64().unwrap() as usize,
+                desc: comb["sort"]["desc"].as_bool().unwrap(),
+            };
+            let view = table.build_view(Some(spec), &filters).expect("combined view");
+            let rows: Vec<u64> =
+                comb["rows"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+            assert!(rows.len() > 10, "combined check should keep a meaningful subset");
+            assert_eq!(view, rows, "hdu {hdu} combined filters + sort");
         }
     }
 }

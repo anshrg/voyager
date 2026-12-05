@@ -68,7 +68,7 @@ fn sorted_filtered_view_export_round_trips() {
     let view = src
         .build_view(
             Some(SortSpec { col: 3, desc: true }),
-            Some(FilterSpec { col: 0, query: ">40".to_string() }),
+            &[FilterSpec { col: 0, query: ">40".to_string() }],
         )
         .expect("non-identity view");
     assert!(!view.is_empty() && (view.len() as u64) < src.nrows, "view is a strict subset");

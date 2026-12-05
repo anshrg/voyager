@@ -102,7 +102,7 @@ fn unmatched_left_rows_have_null_right_and_separation() {
     }
 
     // Sorting by Separation puts the null (unmatched) rows last.
-    let view = j.build_view(Some(SortSpec { col: 2 * ncol, desc: false }), None).unwrap();
+    let view = j.build_view(Some(SortSpec { col: 2 * ncol, desc: false }), &[]).unwrap();
     let n = view.len();
     assert_eq!(n as u64, src.nrows);
     assert!(view[..n / 2].iter().all(|&r| r % 2 == 0), "matched rows first");
