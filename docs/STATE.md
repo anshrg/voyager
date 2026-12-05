@@ -5,6 +5,33 @@
 > history lives in `git log`. New feature ideas go to `BACKLOG.md`, durable
 > decisions with rationale to `CLAUDE.md`.
 
+## M4 table polish (#2) + M5 match modes (#10) — branch `issue-2-m4-polish`, awaiting user verification
+
+**Table viewer** (`src/render/table.ts`, rewritten):
+- **Filter row**: one input per visible column under the header. Filters are ANDed. The backend `table_view` now takes `filters: Vec<FilterReq>`, and `build_view`/`build_view_from` take `&[FilterSpec]`. Syntax is unchanged: `>x >=x <x <=x =x lo..hi` on numeric columns, anything else is a case-insensitive substring. Esc clears a filter input; "Clear filters" sits in the table bar. Gate: `combined` in expected.json (RA > 150.1 AND FLUX in −0.5..1.5, sorted desc, full row order vs numpy).
+- **Columns**:
+  - Drag a header to reorder (4 px threshold; a plain click still sorts).
+  - Drag a header's right edge to resize; double-click the edge to reset.
+  - "Columns ▾" opens a checklist with search, All/None/Reset. Hiding a column drops its filter.
+  - Layout, sort and filters are kept per `path#hdu` for the session (`TableView.saved`).
+  - `presetHidden()` seeds a table that hasn't loaded yet; one-sided joins use it.
+- **Selection + copy**:
+  - Click selects the row (and still locates it on the image). Shift-click extends, ⌘-click toggles, ↑/↓ move (and locate), ⌘A selects all.
+  - ⌘C copies the clicked cell when one row is selected, otherwise the rows as TSV with a header. ⇧⌘C always copies rows. Values are full precision, capped at 100k rows.
+  - The old reverse-link "highlight" is now just the selection (`.table-row.selected`).
+- **Export ▾** → FITS… (all columns, bit-exact rows, as before) or CSV… (visible columns in on-screen order). The new `table::csv` writes shortest round-trip floats, f32 columns as f32, `True/False`, and empty fields for null. `Column::single_precision()` is new. Gates: `tests/table_csv.rs`; astropy `ascii.read` of the output matched the FITS bit-exactly (checked out-of-band).
+- Sort speed (the last #2 item) was already handled by the column cache.
+
+**Crossmatch** (`xmatch`, `table::join`, Match panel):
+- `MatchMode` adds `Best2` (best for each B row) and `BestSymmetric` (TOPCAT "best": greedy one-to-one, closest first, ties by (a, b)). Pairs now always come back sorted by (a, sep, b).
+- `JoinType` + `join::build_rows`: 1and2 / all1 / all2 / 1or2 / 1not2 / 2not1. `JoinRow.a` is now `Option<u64>`; B-only rows export a null left side. Row order: A-side rows in A order (pairs grouped under their A row), then unmatched B rows.
+- The `xmatch_tables` command takes `mode` + `join` and returns `matchedA/matchedB/totalB/ncolsA`. The readout shows A and B matched fractions.
+- 1not2 / 2not1 results open with the empty side's columns hidden (they're still in a FITS export).
+- Gates: `best2` + `best_symmetric` in xmatch_expected.json (scripts/gen_xmatch_fixtures.py; **the venv needed scipy**, now installed). Regenerating moved old values only at ≤1e-17 (newer astropy). Join row-building unit tests live in `join.rs`.
+- **Perf on this Mac** (release, `--ignored`): 1M×1M best 0.57–0.67 s, symmetric 0.52 s. That closes #10's open perf item.
+
+Test data for the checklist: `/private/tmp/claude-503/s/213955877748/scratchpad/m4m5/` (`cat_a_wide.fits` 2000×36 cols, `cat_b_spec.fits` 1500 rows, 1000 within 0.5″ of A). Regenerate with `gen_m4m5.py` next to it. astropy reference at r = 1″: best 1035, best2 1019, symmetric 1011, all 1061, 1not2 (best) 965, 2not1 (best) 492. Filter MAG_F200W `22..24` AND FLUX_03 `>2` → 92 rows.
+
 ## RGB reprojection: bands on different pixel grids — branch `rgb-reproject`, awaiting user verification
 
 Composites now accept bands on different grids (NIRCam 30 mas + MIRI 60 mas, rotated, offset tangent points). No pixels are resampled on the CPU.
