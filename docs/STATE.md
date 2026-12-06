@@ -5,7 +5,9 @@
 > history lives in `git log`. New feature ideas go to `BACKLOG.md`, durable
 > decisions with rationale to `CLAUDE.md`.
 
-## Preferences panel + zoom-to-cursor + pan cursor — branch `zoom-to-cursor`, awaiting user verification
+## Preferences panel + zoom-to-cursor + pan cursor — PR #26 (H. Akins), merged with main 2026-12-06
+
+Merge note: main's global flat-checkbox rules (`input[type="checkbox"]`) outranked `.prefs-switch`, so they now exclude it via `:not(.prefs-switch)`.
 
 - **Prefs store**: `src/prefs.ts` keeps preferences in localStorage (`voyager.prefs`, JSON), with typed `getPref`/`setPref`/`onPrefChange`. Code reads a pref where it uses it, so a change applies to every frame at once.
 - **Adding a pref**: add a field to `Prefs` and `DEFAULTS`, a validator line in `load`, and a `PREF_DEFS` entry (section, label, help, keywords; `kind: "toggle"` for booleans). New sections go in `PREF_SECTIONS`. The panel needs no other change. Other control kinds (choice, number) aren't built yet.
@@ -16,6 +18,91 @@
   - Keys: Esc clears the search, then closes; ⌘, and ⌘W close; ⌘F focuses search. A capture-phase keydown stops app shortcuts (g/b/[/]/Delete/⌘Z) from reaching the image while the panel is open.
 - **zoomToCursor** (Navigation, default `false`, which keeps Ansh's view-center zoom): the wheel handler takes the image point under the cursor, changes the scale, then shifts `cx/cy` so that point stays under the cursor. Going through `toImage` keeps it correct under view rotation, and WCS lock propagates through `emitCamera`.
 - **Cursor**: a pan drag (left in Pan, ⌥/right-drag in edit tools) shows `grabbing` until release. pointerup then re-runs `updateHover`. Idle stays the CSS crosshair, for precise readout.
+
+## M4 table polish (#2) + M5 match modes (#10) — branch `issue-2-m4-polish` (PR #27), round 4 user-verified 2026-12-06, merged
+
+Round 3 results (user, 2026-12-05): all 9 checks passed. Requested fixes: the gutter's FILTER label was clipped; ⌘⌫ on a single cell deleted its row; a flicker after moving rows; the ″ after the search radius sat too far from the number. New asks: ⌘V paste and double-click cell editing.
+
+Round 4 results (user, 2026-12-06): all checks passed; pasting from an external spreadsheet wasn't tried. Deferred follow-ups are in BACKLOG ("Table session edits follow-ups").
+
+**Round 4: cell values + fixes**:
+- `EditState.values` holds typed/pasted values per column → native row. A value is never Null (blank text = clear), and setting a value and clearing a cell replace each other.
+- `edit::parse_cell` parses text per column kind and makes it canonical via `canonical_cell`: encode into the FITS field with `write::encode_field`, then read it back. So float32 columns hold float32 values, scaled ints snap to their step, and out-of-range / TNULL / over-long / non-ASCII values are refused. What's shown is exactly what's exported.
+- `export_rows` encodes values; `Edited`, `patch` and `edited_columns` (`touched`) overlay them.
+- `Column.editable` (serialized): false for vectors and generated INDEX columns.
+- New op `setCells {row, cols, values[][]}`: rows past the end of the view are dropped and reported (`dropped`), and index columns are skipped.
+- New command `clipboard_text`: pbpaste (wl-paste / xclip on Linux) with a UTF-8 LANG. This avoids WebKit's paste-permission bubble.
+- Frontend:
+  - ⌘V pastes TSV at the selection's top-left. One value over a block fills the block, a header line of column names is skipped, and the pasted block is selected afterwards.
+  - Double-click (detected via mousedown `detail === 2`, because the first press re-renders the rows), Enter or F2 opens a floating editor. Enter commits and moves down, Tab moves right, Esc cancels, blur/scroll commits; a rejected value reopens the editor.
+  - ⌘⌫ deletes only whole rows/columns; on a cell selection it clears.
+  - `rebuildView(keepPlace)` keeps the old rows on screen and prefetches the visible chunks before swapping them in (`holdFetch`), which fixes the flicker.
+  - The gutter width fits its measured UNIT/FILTER labels.
+- Gates: the `edit.rs` unit tests cover parse/canonical and set-vs-clear; `tests/table_edit.rs` round-trips typed int/float32/string values through FITS. astropy read the typed values back correctly (checked by hand). Rust total: 118.
+
+Round 2 results (user, 2026-12-05): everything passed except Esc → previous sort (focus was on the Filter button, so the table never saw the key; Esc is now also routed app-wide via `TableView.escape()`). The user dropped the `row` gutter column; `#` is now 0-based.
+
+**Round 3: session edits** (spreadsheet-style; the file on disk is never modified, Export writes the edits):
+- Backend: `table/edit.rs`.
+  - `EditState` holds deleted rows (bitset), a custom row order `base` over all rows, cleared cells (a bitset per column), and generated `index_cols`.
+  - `Edited<T>` is a `RowSource` wrapper (index columns appended; cleared cells → Null). `build_view_over` starts from `EditState::order` (base minus deleted); ties keep base order. A custom order disables cone nearest-first.
+  - `move_rows` bakes the shown order (sort / nearest-first) into the base, with hidden rows kept in place, then moves the rows.
+  - Commands: `table_edit` (op: deleteRows / clearCells / moveRows with view-position ranges, or addIndexColumn) and `table_undo` (snapshot stack, 100 deep). Both invalidate the cached view.
+  - Edits are applied in `table_columns`, `table_rows`, `table_view_pos`, `table_columns_f64` (deleted rows → NaN), crossmatch (deleted or cleared positions never match; deleted rows dropped from outer joins), and both exports (`use_view` off still means edited order minus deleted rows).
+- FITS export is one generic path, `write::export_rows` over the `RawRows` trait (Table and Joined). Nulls (cleared cells, a join's unmatched side) are written as NaN / blanks / logical 0 / **TNULL** for ints (a type-minimum sentinel is declared when the column had none).
+  - The reader now parses `TNULLn`.
+  - This fixes the old wart where unmatched join int cells exported as 0; the join tests are now exact.
+  - astropy masks the cleared cells correctly (checked by hand).
+- Frontend:
+  - ⌫ clears cells; ⌘X cuts; ⌘⌫ deletes rows (or columns when columns are selected); ⌘Z undoes. Keys typed into filter inputs are ignored by these shortcuts.
+  - Right-click menus on headers and on cells/gutter.
+  - Drag selected row numbers to move rows. This turns the sort off, because the sort becomes the row order; undo restores the sort.
+  - Column delete is frontend layout (`st.deleted`); undo restores it.
+  - Insert index column = backend `INDEX` column (native row), placed left of the clicked column.
+  - `TableView.exportColumns` makes export skip deleted columns.
+- Gates: `tests/table_edit.rs` (views, FITS round trip incl. TNULL and index column, CSV) and `edit.rs` unit tests (move semantics). Rust total 116.
+
+**Other round 3**:
+- All native controls are flat: global `select`, checkbox, colour well, range and number rules at the end of styles.css.
+- `overscroll-behavior: none` everywhere (no rubber-band gap beside the columns).
+
+Round 1 results (user, 2026-12-05): filters, column menu, matching and per-table memory passed. Drag passed only after a tweak. Copy passed but the user wanted a spreadsheet model. Export failed: they used FITS, which wrote all columns. Everything below is the round-2 state.
+
+**Table viewer** (`src/render/table.ts`, spreadsheet-style):
+- **Gutter**: one sticky-left `#` column, the view position, 0-based (round 3; a native-row ID is the generated INDEX column).
+- **Header rows**: names (with the ▲▼/⇅ sort control at the right end), units (shown only if any visible column has one; no longer inline after the name), and the filter row. Each starts with a gutter label: the names row's label selects all names, the units row's selects all units.
+- **Selection** (`Sel` union):
+  - A cell click selects that cell and still locates the row on the image.
+  - Shift-click or shift+arrows select a block; arrows move the cursor.
+  - A gutter click selects whole rows (shift extends, ⌘ toggles).
+  - A header click selects the column (shift extends). A header drag still reorders.
+  - ⌘A selects all; Esc clears the selection, or with nothing selected restores the pre-filter sort.
+- **Copy**: a cell block copies as TSV with no header (⇧⌘C adds the names). Rows, columns and all include the names. The names/units rows copy one line. A single cell copies bare.
+- **No text selection** in the grid (`user-select: none`, plus mousedown `preventDefault` in the header). This fixes the drag feedback being hidden.
+- **Coordinate filter**: Find coord… within [r]″ [○/□] **Filter** → `TableView.setCone`.
+  - Backend: `table_view` takes `cone {raCol, decCol, ra, dec, radiusArcsec, shape}`. `table::cone_distances` gives the separation for rows inside the region (circle = separation ≤ r; box = |offset lon|, |offset lat| ≤ r, as in astropy `spherical_offsets_to`), and NaN for rows outside.
+  - With no column sort, `build_view_from` orders rows nearest first. The previous sort is kept in `sortBeforeCone`; the chip's "↺ previous sort", Esc, or × restores it.
+  - Gate: `cones` in expected.json (2 circles + 1 box: rows, order, separation vs astropy).
+- **Enter** (goto mode) pulses the found row (`revealRow(row, flash)`).
+
+**Export ▾**: toggles "Apply sort & filters" and "Visible columns only" (localStorage `voyager.exportUseView` / `voyager.exportVisibleCols`, both default on), then FITS… / CSV….
+- FITS can now write a column subset in any order: `export_view(…, cols)` / `Joined::export(…, select)` repack each field's bytes verbatim (`write::field_span`, `pick_fields`).
+- Gates: `column_subset_export_reorders_and_keeps_values_exact`, `joined_export_column_subset`.
+
+**Other**:
+- A file with no image opens on its first table HDU, in the Table view (`addFrame`).
+- The Match panel is a sectioned form (`xm-*` classes; the RGB dialog keeps `match-*`) with flat selects. The "gradient" was WebKit's native `<select>` styling; `.xm-select` uses `appearance: none` plus a CSS chevron.
+
+**Crossmatch** (round 1, user-passed):
+- `MatchMode` gains `Best2` and `BestSymmetric` (TOPCAT "best": greedy one-to-one, closest first, ties by (a, b)).
+- `JoinType` + `join::build_rows` cover all six joins; `JoinRow.a` is now `Option`.
+- One-sided joins start with the empty side's columns hidden (`presetHidden`).
+- Gates: `best2` and `best_symmetric` in xmatch_expected.json (the venv needed scipy, now installed). Perf: 1M×1M best 0.6 s, symmetric 0.5 s.
+
+**Test data**: `/private/tmp/claude-503/s/213955877748/scratchpad/m4m5/` (`gen_m4m5.py` next to it). astropy references:
+- Match at r = 1″: best 1035, best2 1019, symmetric 1011, all 1061; 1not2 965; 2not1 492.
+- Filter MAG_F200W `22..24` AND FLUX_03 `>2` → 92 rows.
+- Coordinate `150.1 2.2`, r = 60″: circle 189 rows, box 222; nearest is row 193 at 4.192″.
 
 ## RGB reprojection: bands on different pixel grids — branch `rgb-reproject`, awaiting user verification
 

@@ -30,7 +30,7 @@ fn self_match_rows(t: &Table) -> Vec<JoinRow> {
         .iter()
         .map(|p| {
             assert_eq!(p.a, p.b, "best match is the row itself");
-            JoinRow { a: p.a, b: Some(p.b), sep_deg: Some(p.sep_deg) }
+            JoinRow { a: Some(p.a), b: Some(p.b), sep_deg: Some(p.sep_deg) }
         })
         .collect()
 }
@@ -83,9 +83,9 @@ fn unmatched_left_rows_have_null_right_and_separation() {
     let rows: Vec<JoinRow> = (0..left.nrows)
         .map(|a| {
             if a % 2 == 0 {
-                JoinRow { a, b: Some(a), sep_deg: Some(0.0) }
+                JoinRow { a: Some(a), b: Some(a), sep_deg: Some(0.0) }
             } else {
-                JoinRow { a, b: None, sep_deg: None }
+                JoinRow { a: Some(a), b: None, sep_deg: None }
             }
         })
         .collect();
@@ -102,7 +102,7 @@ fn unmatched_left_rows_have_null_right_and_separation() {
     }
 
     // Sorting by Separation puts the null (unmatched) rows last.
-    let view = j.build_view(Some(SortSpec { col: 2 * ncol, desc: false }), None).unwrap();
+    let view = j.build_view(Some(SortSpec { col: 2 * ncol, desc: false }), &[]).unwrap();
     let n = view.len();
     assert_eq!(n as u64, src.nrows);
     assert!(view[..n / 2].iter().all(|&r| r % 2 == 0), "matched rows first");
@@ -114,14 +114,16 @@ fn joined_export_round_trips_through_reader() {
     let file = FitsFile::open(&fixtures().join("sample.fits")).unwrap();
     let left = Table::open(&file, 2).unwrap();
     let right = Table::open(&file, 2).unwrap();
-    // Mixed rows incl. an unmatched one, exported through a reordering view.
+    // Mixed rows incl. an A-only and a B-only row (all1/2not1/1or2 joins),
+    // exported through a reordering view.
     let mut rows = self_match_rows(&left);
-    rows[7] = JoinRow { a: 7, b: None, sep_deg: None };
+    rows[7] = JoinRow { a: Some(7), b: None, sep_deg: None };
+    rows[8] = JoinRow { a: None, b: Some(8), sep_deg: None };
     let j = Joined::new(left, right, &rows);
     let view: Vec<u64> = (0..rows.len() as u64).rev().collect();
 
     let path = out_path("joined.fits");
-    let n = j.export(Some(&view), Some("XMATCH_TEST"), &path).unwrap();
+    let n = j.export(Some(&view), None, Some("XMATCH_TEST"), &path).unwrap();
     assert_eq!(n as usize, rows.len());
 
     let out_file = FitsFile::open(&path).unwrap();
@@ -136,19 +138,40 @@ fn joined_export_round_trips_through_reader() {
     for out_row in 0..exported.nrows {
         let src_row = view[out_row as usize];
         for col in 0..j.columns().len() {
-            let want = match j.cell(col, src_row) {
-                // Unmatched int/logical cells export as zero (no TNULL yet).
-                Cell::Null if !matches!(exported.cell(col, out_row), Cell::Null) => {
-                    let got = exported.cell(col, out_row);
-                    assert!(
-                        got == Cell::Int(0) || got == Cell::Str(String::new()) || got == Cell::Bool(false),
-                        "null col {col} row {out_row} exported as {got:?}"
-                    );
-                    continue;
-                }
-                c => c,
+            // Unmatched sides export as real nulls (NaN / TNULL / undefined
+            // logical); only strings come back as "" (FITS has no string null).
+            let want = match (j.cell(col, src_row), &j.columns()[col].kind) {
+                (Cell::Null, voyager_lib::table::ColKind::Str) => Cell::Str(String::new()),
+                (c, _) => c,
             };
             assert_eq!(exported.cell(col, out_row), want, "col {col} out-row {out_row}");
         }
+    }
+}
+
+#[test]
+fn joined_export_column_subset() {
+    let file = FitsFile::open(&fixtures().join("sample.fits")).unwrap();
+    let left = Table::open(&file, 2).unwrap();
+    let right = Table::open(&file, 2).unwrap();
+    let mut rows = self_match_rows(&left);
+    rows[3] = JoinRow { a: None, b: Some(3), sep_deg: None };
+    let j = Joined::new(left, right, &rows);
+    let ncol = j.columns().len();
+    // Separation first, then a right-side column, then a left-side one.
+    let sel = [ncol - 1, ncol - 2, 0];
+    let path = out_path("joined_subset.fits");
+    j.export(None, Some(&sel), None, &path).unwrap();
+    let out_file = FitsFile::open(&path).unwrap();
+    let out = Table::open(&out_file, 1).unwrap();
+    assert_eq!(out.columns.len(), 3);
+    for (k, &c) in sel.iter().enumerate() {
+        assert_eq!(out.columns[k].name, j.columns()[c].name);
+    }
+    for r in 0..out.nrows {
+        // Every cell compares exactly, the B-only row's nulls included.
+        assert_eq!(out.cell(1, r), j.cell(sel[1], r), "right col row {r}");
+        assert_eq!(out.cell(0, r), j.cell(sel[0], r), "sep row {r}");
+        assert_eq!(out.cell(2, r), j.cell(0, r), "left col row {r}");
     }
 }

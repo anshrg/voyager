@@ -1,6 +1,7 @@
 import {
   closeFits,
   exportTable,
+  exportTableCsv,
   getBandInfo,
   getHeader,
   listOpenFiles,
@@ -10,6 +11,7 @@ import {
   openFits,
   parseCoord,
   pickFitsFiles,
+  pickCsvSavePath,
   pickFitsSavePath,
   pickRegionFiles,
   pickRegionSavePath,
@@ -30,6 +32,8 @@ import {
   type ScaleMode,
   type TableCell,
   type TableColumn,
+  type XmatchJoin,
+  type XmatchMode,
   type XmatchSummary,
 } from "./api";
 import type { CreatableShape } from "./render/regionlayer";
@@ -2092,6 +2096,29 @@ async function refreshMatchB(): Promise<void> {
   fillMatchColSelects(matchSelsB(), await tableColumns(c.frame.file.path, c.hdu), c.frame.posOverride);
 }
 
+/** TOPCAT pair-match modes: [value, label, tooltip]. */
+const MATCH_MODES = [
+  ["best", "best for each A row", "Each A row pairs with its nearest B row; a B row may repeat (TOPCAT best1)"],
+  ["symmetric", "best, symmetric", "One-to-one: closest pairs first, each row used at most once (TOPCAT best)"],
+  ["best2", "best for each B row", "Each B row pairs with its nearest A row; an A row may repeat (TOPCAT best2)"],
+  ["all", "all matches", "Every A–B pair within the radius"],
+] as const satisfies ReadonlyArray<readonly [XmatchMode, string, string]>;
+
+/** TOPCAT join types: [value, label]. */
+const MATCH_JOINS = [
+  ["1and2", "1 and 2 (matched pairs)"],
+  ["all1", "all from 1"],
+  ["all2", "all from 2"],
+  ["1or2", "1 or 2 (everything)"],
+  ["1not2", "1 not 2 (unmatched A)"],
+  ["2not1", "2 not 1 (unmatched B)"],
+] as const satisfies ReadonlyArray<readonly [XmatchJoin, string]>;
+
+/** A select's value narrowed to one of `options`' keys (else `fallback`). */
+function pickOption<T extends string>(options: ReadonlyArray<readonly [T, ...string[]]>, value: string, fallback: T): T {
+  return options.find((o) => o[0] === value)?.[0] ?? fallback;
+}
+
 async function runMatch(): Promise<void> {
   const statusEl = must<HTMLElement>("match-status");
   const a = matchA;
@@ -2108,6 +2135,7 @@ async function runMatch(): Promise<void> {
     statusEl.textContent = "pick RA and Dec columns for both tables";
     return;
   }
+  const join = pickOption(MATCH_JOINS, must<HTMLSelectElement>("match-join").value, "1and2");
   const runBtn = must<HTMLButtonElement>("match-run-btn");
   runBtn.disabled = true;
   statusEl.textContent = "matching…";
@@ -2122,14 +2150,25 @@ async function runMatch(): Promise<void> {
       raColB: Number(selsB.ra.value),
       decColB: Number(selsB.dec.value),
       radiusArcsec: radius,
-      join: must<HTMLSelectElement>("match-join").value === "all1" ? "all1" : "1and2",
+      mode: pickOption(MATCH_MODES, must<HTMLSelectElement>("match-mode").value, "best"),
+      join,
     });
     must<HTMLElement>("match-panel").style.display = "none";
+    // A one-sided join (1 not 2 / 2 not 1) has nothing in the other side's
+    // columns or Separation: start with them hidden (Columns ▾ restores).
+    const ncol = sum.columns.length;
+    const range = (lo: number, hi: number): number[] => Array.from({ length: hi - lo }, (_, i) => lo + i);
+    if (join === "1not2") tableView?.presetHidden(sum.path, 0, range(sum.ncolsA, ncol));
+    if (join === "2not1") tableView?.presetHidden(sum.path, 0, [...range(0, sum.ncolsA), ncol - 1]);
     await openDerivedFrame(sum);
     const skipped = sum.skippedA + sum.skippedB;
+    const pct = (n: number, d: number): string => (d > 0 ? ` (${((100 * n) / d).toFixed(1)}%)` : "");
     must<HTMLElement>("readout").textContent =
-      `matched ${sum.matched.toLocaleString()} of ${sum.totalA.toLocaleString()} rows` +
-      (sum.medianSepArcsec !== null ? ` (median sep ${sum.medianSepArcsec.toFixed(3)}″)` : "") +
+      `${sum.matched.toLocaleString()} pair${sum.matched === 1 ? "" : "s"}: ` +
+      `A ${sum.matchedA.toLocaleString()}/${sum.totalA.toLocaleString()}${pct(sum.matchedA, sum.totalA)}, ` +
+      `B ${sum.matchedB.toLocaleString()}/${sum.totalB.toLocaleString()}${pct(sum.matchedB, sum.totalB)} matched` +
+      (sum.medianSepArcsec !== null ? `, median sep ${sum.medianSepArcsec.toFixed(3)}″` : "") +
+      ` → ${sum.nrows.toLocaleString()} rows` +
       (skipped > 0 ? ` — skipped ${skipped} row${skipped === 1 ? "" : "s"} with invalid coordinates` : "");
   } catch (err) {
     statusEl.textContent = `match failed: ${String(err)}`;
@@ -2138,8 +2177,27 @@ async function runMatch(): Promise<void> {
   }
 }
 
-/** Save the active table (through its current sort/filter) as a FITS file. */
-async function exportActiveTable(): Promise<void> {
+/** Export options (Export ▾ toggles), remembered across sessions. */
+const exportOpts = {
+  get useView(): boolean {
+    return localStorage.getItem("voyager.exportUseView") !== "0";
+  },
+  set useView(v: boolean) {
+    localStorage.setItem("voyager.exportUseView", v ? "1" : "0");
+  },
+  get visibleCols(): boolean {
+    return localStorage.getItem("voyager.exportVisibleCols") !== "0";
+  },
+  set visibleCols(v: boolean) {
+    localStorage.setItem("voyager.exportVisibleCols", v ? "1" : "0");
+  },
+};
+
+/** Save the active table as FITS or CSV. The Export ▾ toggles decide whether
+ *  the current sort + filters apply (else every row in file order) and
+ *  whether only the visible columns, in on-screen order, are written (else
+ *  every column in file order). FITS copies each field's bytes verbatim. */
+async function exportActiveTable(format: "fits" | "csv"): Promise<void> {
   const frame = activeFrame();
   const readout = must<HTMLElement>("readout");
   if (!frame) return;
@@ -2149,15 +2207,27 @@ async function exportActiveTable(): Promise<void> {
     return;
   }
   const name = displayName(frame.file.path);
-  const suggested = isDerivedPath(frame.file.path)
-    ? `${name}.fits`
-    : `${name.replace(/\.fits?$/i, "")}_table.fits`;
-  const out = await pickFitsSavePath(suggested);
+  const stem = isDerivedPath(frame.file.path) ? name : `${name.replace(/\.fits?$/i, "")}_table`;
+  const out =
+    format === "fits" ? await pickFitsSavePath(`${stem}.fits`) : await pickCsvSavePath(`${stem}.csv`);
   if (!out) return;
   readout.textContent = "exporting…";
+  const useView = exportOpts.useView;
+  // Visible columns in on-screen order, or every column not deleted (null =
+  // this table was never laid out: all columns). Session edits — deleted
+  // rows, row order, cleared cells, index columns — are always written.
+  const cols = tableView?.exportColumns(frame.file.path, tblHdu, exportOpts.visibleCols) ?? null;
   try {
-    const n = await exportTable(frame.file.path, tblHdu, out, true);
-    readout.textContent = `exported ${n.toLocaleString()} rows → ${out}`;
+    let n: number;
+    if (format === "fits") {
+      n = await exportTable(frame.file.path, tblHdu, out, useView, cols);
+    } else {
+      const all = (await tableColumns(frame.file.path, tblHdu)).map((c) => c.index);
+      n = await exportTableCsv(frame.file.path, tblHdu, out, cols ?? all, useView);
+    }
+    const ncol = cols?.length;
+    readout.textContent =
+      `exported ${n.toLocaleString()} rows${ncol !== undefined ? ` × ${ncol} columns` : " (all columns)"} → ${out}`;
   } catch (err) {
     readout.textContent = `export failed: ${String(err)}`;
   }
@@ -2165,7 +2235,7 @@ async function exportActiveTable(): Promise<void> {
 
 /** Coordinate probe ("goto" for tables): find catalog rows near a typed
  *  coordinate, reveal the nearest in the table, mark it on a shown image. */
-async function probeCoordinate(query: string): Promise<void> {
+async function probeCoordinate(query: string, mode: "goto" | "filter" = "goto"): Promise<void> {
   const frame = activeFrame();
   const readout = must<HTMLElement>("readout");
   const box = must<HTMLInputElement>("probe-box");
@@ -2194,6 +2264,26 @@ async function probeCoordinate(query: string): Promise<void> {
     }
     if (raCol === null || decCol === null) {
       readout.textContent = "no RA/Dec columns found (pick them with the position-column selector)";
+      return;
+    }
+    if (mode === "filter") {
+      const shape = must<HTMLSelectElement>("probe-shape").value === "box" ? "box" : "circle";
+      const what = shape === "box" ? `in a ±${radius}″ box around` : `within ${radius}″ of`;
+      const n = (await tableView?.setCone({
+        raCol,
+        decCol,
+        ra,
+        dec,
+        radiusArcsec: radius,
+        shape,
+        label: `${what} ${query.trim()}`,
+      })) ?? 0;
+      box.classList.toggle("goto-error", n === 0);
+      if (frame.viewer && frame.wcs) {
+        const p = frame.wcs.worldToPix(ra, dec);
+        if (p) frame.viewer.setMarker(p[0], p[1]);
+      }
+      readout.textContent = `${n.toLocaleString()} row${n === 1 ? "" : "s"} ${what} ${query.trim()}, nearest first`;
       return;
     }
     const [ras, decs] = await tableColumnsF64(frame.file.path, tblHdu, [raCol, decCol]);
@@ -2231,7 +2321,7 @@ async function probeCoordinate(query: string): Promise<void> {
     }
     box.classList.remove("goto-error");
     const sep = ((2 * Math.asin(Math.min(1, Math.sqrt(bestD2) / 2))) / d2r) * 3600;
-    await tableView?.revealRow(bestRow);
+    await tableView?.revealRow(bestRow, true);
     // Drop the goto crosshair at the probed coordinate on a shown image.
     if (frame.viewer && frame.wcs) {
       const p = frame.wcs.worldToPix(ra, dec);
@@ -2272,9 +2362,11 @@ async function addFrame(
   const cell = el("div", "frame-cell");
   must<HTMLElement>("frames-grid").append(cell);
   // JWST-style files have an empty primary HDU; jump to the first image HDU
-  // that actually has pixels (usually SCI).
+  // that actually has pixels (usually SCI). With no image, open the first
+  // table (catalog files go straight to the Table view, not the header).
   const firstImg = file.hdus.find(isViewableImage);
-  const selectedHdu = rgb ? rgb.hdu : firstImg ? firstImg.index : 0;
+  const firstTbl = file.hdus.find(isTableHdu);
+  const selectedHdu = rgb ? rgb.hdu : (firstImg ?? firstTbl)?.index ?? 0;
   const hdu = file.hdus[selectedHdu];
   const tab: ViewTab = isViewableImage(hdu) ? "image" : isTableHdu(hdu) ? "table" : "header";
   const frame: Frame = {
@@ -2591,10 +2683,56 @@ function buildUi(): void {
   matchBtn.id = "match-btn";
   matchBtn.title = "Crossmatch this catalog against another open catalog by sky position (TOPCAT pair match)";
   matchBtn.addEventListener("click", () => void openMatchPanel());
-  const exportBtn = el("button", "", "Export…");
+  const exportWrap = el("div", "table-cols-wrap");
+  const exportBtn = el("button", "", "Export ▾");
   exportBtn.id = "export-table-btn";
-  exportBtn.title = "Save this table (with the current sort/filter applied) as a FITS file";
-  exportBtn.addEventListener("click", () => void exportActiveTable());
+  exportBtn.title = "Save this table as FITS or CSV (choose rows and columns in the menu)";
+  const exportMenu = el("div", "table-cols-menu export-menu");
+  exportMenu.style.display = "none";
+  const exportItem = (label: string, title: string, format: "fits" | "csv"): HTMLButtonElement => {
+    const b = el("button", "menu-item", label);
+    b.title = title;
+    b.addEventListener("click", () => {
+      exportMenu.style.display = "none";
+      void exportActiveTable(format);
+    });
+    return b;
+  };
+  const exportToggle = (label: string, title: string, get: () => boolean, set: (v: boolean) => void): HTMLElement => {
+    const row = el("label", "menu-toggle");
+    row.title = title;
+    const cb = el("input");
+    cb.type = "checkbox";
+    cb.checked = get();
+    cb.addEventListener("change", () => set(cb.checked));
+    row.append(cb, el("span", "", label));
+    return row;
+  };
+  exportMenu.append(
+    exportToggle(
+      "Apply sort & filters",
+      "On: only the rows passing the current filters, in the current order. Off: every row, in file order.",
+      () => exportOpts.useView,
+      (v) => (exportOpts.useView = v),
+    ),
+    exportToggle(
+      "Visible columns only",
+      "On: the shown columns, in on-screen order. Off: every column, in file order.",
+      () => exportOpts.visibleCols,
+      (v) => (exportOpts.visibleCols = v),
+    ),
+    el("div", "menu-sep"),
+    exportItem("FITS…", "Save as a FITS binary table (values copied exactly)", "fits"),
+    exportItem("CSV…", "Save as comma-separated text (full-precision values)", "csv"),
+  );
+  exportBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    exportMenu.style.display = exportMenu.style.display === "none" ? "" : "none";
+  });
+  document.addEventListener("pointerdown", (e) => {
+    if (!exportWrap.contains(e.target as Node)) exportMenu.style.display = "none";
+  });
+  exportWrap.append(exportBtn, exportMenu);
   const probeBox = el("input", "goto");
   probeBox.id = "probe-box";
   probeBox.placeholder = "Find coord…";
@@ -2607,7 +2745,24 @@ function buildUi(): void {
   const probeRadius = el("input", "probe-radius");
   probeRadius.id = "probe-radius";
   probeRadius.value = "5";
-  probeRadius.title = "Probe search radius (arcsec)";
+  probeRadius.title = "Search radius in arcsec (for a box: half the side)";
+  const probeShape = el("select", "control-select");
+  probeShape.id = "probe-shape";
+  for (const [v, label] of [
+    ["circle", "○ circle"],
+    ["box", "□ box"],
+  ] as const) {
+    const opt = el("option", "", label);
+    opt.value = v;
+    probeShape.append(opt);
+  }
+  probeShape.title = "Region shape for Filter: a circle of that radius, or a north-up box of that half-width";
+  const probeFilterBtn = el("button", "", "Filter");
+  probeFilterBtn.title =
+    "Keep only rows inside the region, nearest first (↺ in the table bar or Esc returns to your previous sort; × removes the filter)";
+  probeFilterBtn.addEventListener("click", () => void probeCoordinate(probeBox.value, "filter"));
+  const probeGroup = el("div", "probe-group");
+  probeGroup.append(probeBox, el("span", "probe-label", "within"), probeRadius, el("span", "probe-label probe-unit", "″"), probeShape, probeFilterBtn);
   tableControls.append(
     overlayBtn,
     clearOverlayBtn,
@@ -2615,67 +2770,93 @@ function buildUi(): void {
     posColASel,
     posColBSel,
     matchBtn,
-    exportBtn,
-    probeBox,
-    probeRadius,
+    exportWrap,
+    probeGroup,
   );
 
   // Crossmatch panel (floating; opened by the Match… button).
   const matchPanel = el("div", "match-panel");
   matchPanel.id = "match-panel";
   matchPanel.style.display = "none";
-  const mpTitle = el("div", "match-title", "Crossmatch — best match within radius");
+  matchPanel.classList.add("xm-panel");
+  const mpTitle = el("div", "match-title", "Crossmatch");
   const mpClose = el("button", "match-close", "×");
   mpClose.title = "Close";
   mpClose.addEventListener("click", () => {
     matchPanel.style.display = "none";
   });
   mpTitle.append(mpClose);
-  const mpRowA = el("div", "match-row");
-  const aLabel = el("span", "match-a-name");
+  /** A labelled form row: label on the left, controls on the right. */
+  const xmRow = (label: string, ...controls: HTMLElement[]): HTMLElement => {
+    const row = el("div", "xm-row");
+    const ctl = el("div", "xm-ctl");
+    ctl.append(...controls);
+    row.append(el("span", "xm-label", label), ctl);
+    return row;
+  };
+  const xmSection = (title: string, ...rows: HTMLElement[]): HTMLElement => {
+    const sec = el("div", "xm-section");
+    sec.append(el("div", "xm-head", title), ...rows);
+    return sec;
+  };
+  const aLabel = el("span", "xm-name");
   aLabel.id = "match-a-label";
-  const aRa = el("select", "control-select");
+  const aRa = el("select", "xm-select");
   aRa.id = "match-a-ra";
   aRa.title = "Table A RA column (deg)";
-  const aDec = el("select", "control-select");
+  const aDec = el("select", "xm-select");
   aDec.id = "match-a-dec";
   aDec.title = "Table A Dec column (deg)";
-  mpRowA.append(el("span", "match-label", "A:"), aLabel, aRa, aDec);
-  const mpRowB = el("div", "match-row");
-  const bTableSel = el("select", "control-select");
+  const bTableSel = el("select", "xm-select xm-wide");
   bTableSel.id = "match-b-select";
   bTableSel.title = "Table B: another open catalog (or this one, for a self-match)";
   bTableSel.addEventListener("change", () => void refreshMatchB());
-  const bRa = el("select", "control-select");
+  const bRa = el("select", "xm-select");
   bRa.id = "match-b-ra";
   bRa.title = "Table B RA column (deg)";
-  const bDec = el("select", "control-select");
+  const bDec = el("select", "xm-select");
   bDec.id = "match-b-dec";
   bDec.title = "Table B Dec column (deg)";
-  mpRowB.append(el("span", "match-label", "B:"), bTableSel, bRa, bDec);
-  const mpRowOpts = el("div", "match-row");
-  const radiusIn = el("input", "match-radius-input");
+  const radiusIn = el("input", "xm-input");
   radiusIn.id = "match-radius";
   radiusIn.value = "1";
   radiusIn.title = "Match radius (arcsec)";
-  const joinSel = el("select", "control-select");
+  const modeSel = el("select", "xm-select xm-wide");
+  modeSel.id = "match-mode";
+  for (const [v, label, tip] of MATCH_MODES) {
+    const opt = el("option", "", label);
+    opt.value = v;
+    opt.title = tip;
+    modeSel.append(opt);
+  }
+  modeSel.title = "Which pairs count as matches (TOPCAT pair-match modes)";
+  const joinSel = el("select", "xm-select xm-wide");
   joinSel.id = "match-join";
-  for (const [v, label] of [
-    ["1and2", "matched pairs only"],
-    ["all1", "all rows from A"],
-  ] as const) {
+  for (const [v, label] of MATCH_JOINS) {
     const opt = el("option", "", label);
     opt.value = v;
     joinSel.append(opt);
   }
-  joinSel.title = "Join type: keep only matched pairs (1 and 2), or every A row (all from 1)";
-  const mpRun = el("button", "", "Run match");
+  joinSel.title = "Which rows the result keeps (TOPCAT join types)";
+  const mpRun = el("button", "xm-run", "Run match");
   mpRun.id = "match-run-btn";
   mpRun.addEventListener("click", () => void runMatch());
-  mpRowOpts.append(el("span", "match-label", "r″:"), radiusIn, joinSel, mpRun);
-  const mpStatus = el("div", "match-status");
+  const mpStatus = el("div", "match-status xm-status");
   mpStatus.id = "match-status";
-  matchPanel.append(mpTitle, mpRowA, mpRowB, mpRowOpts, mpStatus);
+  const foot = el("div", "xm-foot");
+  foot.append(mpStatus, mpRun);
+  matchPanel.append(
+    mpTitle,
+    xmSection("Table A", xmRow("Table", aLabel), xmRow("RA / Dec", aRa, aDec)),
+    xmSection("Table B", xmRow("Table", bTableSel), xmRow("RA / Dec", bRa, bDec)),
+    xmSection(
+      "Match",
+      xmRow("Radius", radiusIn, el("span", "xm-unit", "arcsec")),
+      xmRow("Pairs", modeSel),
+      xmRow("Keep", joinSel),
+    ),
+    foot,
+  );
   document.body.append(matchPanel);
 
   // RGB composite dialog (floating; opened by RGB…).
@@ -2833,6 +3014,9 @@ function buildUi(): void {
     if (e.key === "Escape") {
       if (pinnedFrame && pinnedFrame !== activeFrame()) pinnedFrame.viewer?.escape();
       activeFrame()?.viewer?.escape();
+      // The table's Esc (clear selection / previous sort) also works with
+      // focus on a toolbar control, e.g. right after pressing Filter.
+      if (must<HTMLElement>("table-pane").style.display !== "none") tableView?.escape();
     }
     if ((e.key === "Delete" || e.key === "Backspace") && !typing) {
       e.preventDefault();

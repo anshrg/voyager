@@ -5,7 +5,9 @@
 //!   scripts/venv/bin/python scripts/gen_fixtures.py
 
 use voyager_lib::fits::FitsFile;
-use voyager_lib::table::{Cell, FilterSpec, RowSource, SortSpec, Table};
+use voyager_lib::table::{
+    build_view_from, cone_distances, Cell, ConeShape, ConeSpec, FilterSpec, RowSource, SortSpec, Table,
+};
 use serde_json::Value as Json;
 use std::path::PathBuf;
 
@@ -83,7 +85,7 @@ fn table_columns_cells_sort_filter_match_astropy() {
             col: sort["col"].as_u64().unwrap() as usize,
             desc: sort["desc"].as_bool().unwrap(),
         };
-        let view = table.build_view(Some(spec), None).expect("sort produces a view");
+        let view = table.build_view(Some(spec), &[]).expect("sort produces a view");
         let top: Vec<u64> = sort["top"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
         assert_eq!(&view[..top.len()], &top[..], "hdu {hdu} sort order (first {})", top.len());
 
@@ -93,13 +95,58 @@ fn table_columns_cells_sort_filter_match_astropy() {
                 col: f["col"].as_u64().unwrap() as usize,
                 query: f["query"].as_str().unwrap().to_string(),
             };
-            let view = table.build_view(None, Some(spec)).expect("filter produces a view");
+            let view = table.build_view(None, &[spec]).expect("filter produces a view");
             assert_eq!(
                 view.len() as u64,
                 f["count"].as_u64().unwrap(),
                 "hdu {hdu} filter {:?} count",
                 f["query"]
             );
+        }
+
+        // Coordinate filter: membership and nearest-first order vs astropy.
+        for cone in chk.get("cones").and_then(|c| c.as_array()).into_iter().flatten() {
+            let spec = ConeSpec {
+                ra_deg: cone["ra"].as_f64().unwrap(),
+                dec_deg: cone["dec"].as_f64().unwrap(),
+                radius_deg: cone["radius_arcsec"].as_f64().unwrap() / 3600.0,
+                shape: if cone["shape"] == "box" { ConeShape::Box } else { ConeShape::Circle },
+            };
+            let (ra, dec) = (table.extract_column(1), table.extract_column(2));
+            let dist = cone_distances(&spec, &ra, &dec);
+            let view = build_view_from(None, &[], &table.columns, None, &[], Some(&dist), table.nrows)
+                .expect("cone view");
+            let rows: Vec<u64> =
+                cone["rows"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+            assert!(!rows.is_empty(), "cone check is vacuous");
+            assert_eq!(view, rows, "hdu {hdu} cone {} {}", cone["shape"], cone["radius_arcsec"]);
+            for (r, want) in rows.iter().zip(cone["sep_deg"].as_array().unwrap()) {
+                let got = dist[*r as usize];
+                assert!((got - want.as_f64().unwrap()).abs() < 1e-6 / 3600.0, "sep row {r}");
+            }
+        }
+
+        // Per-column filters are ANDed, then sorted: the full row order must
+        // match numpy's mask + argsort.
+        if let Some(comb) = chk.get("combined") {
+            let filters: Vec<FilterSpec> = comb["filters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| FilterSpec {
+                    col: f["col"].as_u64().unwrap() as usize,
+                    query: f["query"].as_str().unwrap().to_string(),
+                })
+                .collect();
+            let spec = SortSpec {
+                col: comb["sort"]["col"].as_u64().unwrap() as usize,
+                desc: comb["sort"]["desc"].as_bool().unwrap(),
+            };
+            let view = table.build_view(Some(spec), &filters).expect("combined view");
+            let rows: Vec<u64> =
+                comb["rows"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+            assert!(rows.len() > 10, "combined check should keep a meaningful subset");
+            assert_eq!(view, rows, "hdu {hdu} combined filters + sort");
         }
     }
 }

@@ -86,14 +86,10 @@ anything. Promote items into a milestone deliberately, not casually.
 - Vector / complex / bit (X) / variable-length (P/Q) columns render as a text
   placeholder (`[a, b, …]`, `<binary>`) and can't be sorted. Expanding vector
   columns into sub-columns or a cell-detail popover is a follow-up.
-- Per-column filters (TOPCAT-style header filter row) instead of the single
-  column-dropdown + query. Backend `build_view` takes one filter today.
-- Column show/hide, reorder, resize (drag borders); currently fixed widths
-  derived from name/kind/length.
-- Sort speed on very large tables: `build_view` reads the sort column via
-  strided mmap access (faults a page per row on a cold multi-GB table). The
-  <100 ms / 1M-row target may need contiguous column reads or a key cache.
-- Cell/row selection, copy-to-clipboard, CSV/VOTable export.
+- ~~Per-column filters, column show/hide/reorder/resize, selection + copy,
+  CSV export, sort speed~~ **done (#2)**. Remaining: VOTable export; column
+  layout persisted across app restarts (today: per session); multi-column
+  sort; a filter "not" operator / null tests.
 - ASCII-table `repeat` is reported as the field byte width (not element
   count) — harmless for display but note if it ever matters semantically.
 - Table sort is stable-ish (ties broken by row index); multi-column sort not
@@ -134,14 +130,21 @@ anything. Promote items into a milestone deliberately, not casually.
 
 - **Table export gaps** (writer landed 2026-07-13): ASCII-table sources
   (error cleanly today — re-encode as BINTABLE or copy as TABLE), TNULL/
-  TDISP card carry-over (the reader doesn't parse them either), CSV/VOTable
-  formats, and a header-provenance card (e.g. HISTORY "exported by Voyager,
+  TDISP card carry-over (TNULL is now read and written; TDISP isn't
+  parsed), VOTable format (CSV done), and a header-provenance card (e.g. HISTORY "exported by Voyager,
   view spec …").
 
-- **Match output modes beyond "Best"**: All-matches-within-radius, 1and2,
-  1or2, 1not2, symmetric-best — all cheap follow-ups once the pair-list core
-  exists (different consumers of the same `(row_a, row_b, sep)` pairs). v1
-  ships Best + inner join only (user decision).
+- ~~Match output modes beyond "Best"~~ **done (#10)**: best1/best2/symmetric/
+  all × all six join types. Remaining: one-sided joins could drop the empty
+  side's columns from the FITS export too (today they're only hidden in the
+  view); crossmatching a derived table (export first).
+- **Table session edits follow-ups (#2 round 3–4)**: redo (⇧⌘Z); keeping
+  edits across app restarts (sidecar file); a crossmatch result showing its
+  parents' cleared/typed cells (today the parents' deleted rows and cleared
+  positions are respected, but other edited cells show their file values in
+  the result); type-to-edit (start typing on a selected cell, Sheets-style —
+  skipped because b/g/[/] are app shortcuts); paste that adds rows past the
+  end of the table.
 - **Persistent sidecar column cache**: extracted sort/coord columns (~8 MB
   each) written to a cache dir keyed by (path, mtime, size) so re-opening a
   multi-GB catalog across sessions skips the cold full-file scan.

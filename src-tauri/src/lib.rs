@@ -34,6 +34,39 @@ struct AppState {
     /// table keeps working even if its source file is closed.
     derived: Mutex<HashMap<String, Arc<DerivedDef>>>,
     derived_seq: std::sync::atomic::AtomicU64,
+    /// Session edits per table (`path#hdu`): deleted rows, custom row
+    /// order, cleared cells, index columns — plus undo snapshots.
+    edits: Mutex<HashMap<String, TableEdits>>,
+}
+
+/// One table's current edits and the states to return to on undo.
+#[derive(Default)]
+struct TableEdits {
+    cur: Arc<table::edit::EditState>,
+    undo: Vec<Arc<table::edit::EditState>>,
+}
+
+/// Undo depth per table (snapshots; a custom row order is 8 B/row).
+const MAX_UNDO: usize = 100;
+
+fn edit_key(path: &str, hdu: usize) -> String {
+    // Derived tables ignore the HDU index; normalise so edits always match.
+    if path.starts_with(DERIVED_SCHEME) {
+        format!("{path}#0")
+    } else {
+        format!("{path}#{hdu}")
+    }
+}
+
+/// The current edits of a table (empty if never edited).
+fn edits_for(state: &State<'_, AppState>, path: &str, hdu: usize) -> Arc<table::edit::EditState> {
+    state
+        .edits
+        .lock()
+        .unwrap()
+        .get(&edit_key(path, hdu))
+        .map(|e| e.cur.clone())
+        .unwrap_or_default()
 }
 
 /// A crossmatch result: the two parent tables plus the join row list —
@@ -591,13 +624,25 @@ fn table_columns(
 ) -> Result<Vec<table::Column>, String> {
     let handle = resolve_table(&state, &path, hdu)?;
     let t = handle.open()?;
-    Ok(t.columns().to_vec())
+    Ok(edits_for(&state, &path, hdu).columns(t.columns()))
 }
 
 #[derive(serde::Deserialize)]
 struct SortReq {
     col: usize,
     desc: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConeReq {
+    ra_col: usize,
+    dec_col: usize,
+    ra: f64,
+    dec: f64,
+    radius_arcsec: f64,
+    /// "circle" or "box".
+    shape: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -658,6 +703,40 @@ fn cached_columns<T: RowSource>(
     out.into_iter().map(Option::unwrap).collect()
 }
 
+/// `cached_columns` seen through a table's edits: source columns come from
+/// the cache (raw) and get cleared cells blanked; generated index columns
+/// are synthesized. Same order/`hits` contract.
+#[allow(clippy::too_many_arguments)]
+fn edited_columns<T: RowSource>(
+    cache: &Mutex<table::cache::ColCache>,
+    t: &T,
+    edits: &table::edit::EditState,
+    path: &str,
+    hdu: usize,
+    cols: &[usize],
+    hits: &mut Vec<&'static str>,
+) -> Vec<Arc<Vec<table::Cell>>> {
+    let n_src = t.columns().len();
+    let src: Vec<usize> = cols.iter().copied().filter(|&c| c < n_src).collect();
+    let mut got = cached_columns(cache, t, path, hdu, &src, hits).into_iter();
+    cols.iter()
+        .map(|&c| {
+            if c < n_src {
+                let cells = got.next().unwrap();
+                if edits.touched(c) {
+                    let mut v = (*cells).clone();
+                    edits.patch(c, &mut v);
+                    Arc::new(v)
+                } else {
+                    cells
+                }
+            } else {
+                Arc::new((0..t.nrows()).map(|r| table::Cell::Int(r as i64)).collect())
+            }
+        })
+        .collect()
+}
+
 /// Build (and cache) a sort/filter view over a table HDU. The row-order
 /// permutation is stored in app state; `table_rows` then reads windows of it.
 /// Runs off-thread since sorting/filtering a large catalog touches the mmap.
@@ -666,17 +745,42 @@ async fn table_view(
     path: String,
     hdu: usize,
     sort: Option<SortReq>,
-    filter: Option<FilterReq>,
+    filters: Vec<FilterReq>,
+    cone: Option<ConeReq>,
     state: State<'_, AppState>,
 ) -> Result<ViewResult, String> {
+    let cone = match cone {
+        None => None,
+        Some(c) => {
+            if !(c.radius_arcsec.is_finite() && c.radius_arcsec > 0.0) {
+                return Err("search radius must be a positive number of arcsec".into());
+            }
+            let shape = match c.shape.as_str() {
+                "circle" => table::ConeShape::Circle,
+                "box" => table::ConeShape::Box,
+                other => return Err(format!("unknown region shape {other:?}")),
+            };
+            let spec = table::ConeSpec {
+                ra_deg: c.ra,
+                dec_deg: c.dec,
+                radius_deg: c.radius_arcsec / 3600.0,
+                shape,
+            };
+            Some((spec, c.ra_col, c.dec_col))
+        }
+    };
     let handle = resolve_table(&state, &path, hdu)?;
     let sort = sort.map(|s| table::SortSpec { col: s.col, desc: s.desc });
-    let filter = filter
+    // Per-column filters, ANDed; blank queries are no-ops.
+    let filters: Vec<table::FilterSpec> = filters
+        .into_iter()
         .filter(|f| !f.query.trim().is_empty())
-        .map(|f| table::FilterSpec { col: f.col, query: f.query });
+        .map(|f| table::FilterSpec { col: f.col, query: f.query })
+        .collect();
 
     let path2 = path.clone();
     let cache = state.col_cache.clone();
+    let edits = edits_for(&state, &path, hdu);
     let t0 = Instant::now();
     let (order, nrows, hits) =
         tauri::async_runtime::spawn_blocking(move || -> Result<(Option<Vec<u64>>, u64, String), String> {
@@ -686,26 +790,35 @@ async fn table_view(
             // (see `cached_columns`).
             let mut hits: Vec<&'static str> = Vec::new();
             let mut want: Vec<usize> = Vec::new();
-            if let Some(s) = sort {
-                want.push(s.col);
-            }
-            if let Some(f) = &filter {
-                if !want.contains(&f.col) {
-                    want.push(f.col);
+            let cone_cols = cone.iter().flat_map(|c| [c.1, c.2]);
+            for col in sort.iter().map(|s| s.col).chain(filters.iter().map(|f| f.col)).chain(cone_cols) {
+                if !want.contains(&col) {
+                    want.push(col);
                 }
             }
-            let got = cached_columns(&cache, &t, &path, hdu, &want, &mut hits);
+            let got = edited_columns(&cache, &t, &edits, &path, hdu, &want, &mut hits);
             let col_cells =
                 |col: usize| got[want.iter().position(|&c| c == col).unwrap()].clone();
+            let columns = edits.columns(t.columns());
+            let base = edits.order(t.nrows());
             let sort_cells = sort.map(|s| col_cells(s.col));
-            let filter_cells = filter.as_ref().map(|f| col_cells(f.col));
-            let order = table::build_view_from(
+            let filter_cells: Vec<Arc<Vec<table::Cell>>> =
+                filters.iter().map(|f| col_cells(f.col)).collect();
+            let filter_refs: Vec<&[table::Cell]> =
+                filter_cells.iter().map(|v| v.as_slice()).collect();
+            let cone_dist = cone.map(|(spec, ra_col, dec_col)| {
+                table::cone_distances(&spec, &col_cells(ra_col), &col_cells(dec_col))
+            });
+            let order = table::build_view_over(
                 sort,
-                filter,
-                t.columns(),
+                &filters,
+                &columns,
                 sort_cells.as_deref().map(|v| v.as_slice()),
-                filter_cells.as_deref().map(|v| v.as_slice()),
+                &filter_refs,
+                cone_dist.as_deref(),
                 t.nrows(),
+                base.as_deref(),
+                edits.manual_order(),
             );
             let nrows = order.as_ref().map(|v| v.len() as u64).unwrap_or_else(|| t.nrows());
             Ok((order, nrows, hits.join("+")))
@@ -725,6 +838,8 @@ async fn table_view(
 #[derive(Serialize)]
 struct TablePage {
     rows: Vec<Vec<table::Cell>>,
+    /// Native (file) row index of each returned row.
+    index: Vec<u64>,
 }
 
 /// A window of table rows (`start`..start+count`) mapped through the cached
@@ -739,11 +854,18 @@ fn table_rows(
 ) -> Result<TablePage, String> {
     let handle = resolve_table(&state, &path, hdu)?;
     let t = handle.open()?;
+    let edits = edits_for(&state, &path, hdu);
+    let t = table::edit::Edited::new(&t, &edits);
     let guard = state.table_view.lock().unwrap();
     let view = guard.as_ref().filter(|v| v.path == path && v.hdu == hdu);
-    let order = view.and_then(|v| v.order.as_deref());
+    // No view built for this table yet: its edits still decide the rows.
+    let fallback = if view.is_none() { edits.order(t.nrows()) } else { None };
+    let order = view.and_then(|v| v.order.as_deref()).or(fallback.as_deref());
     let rows = t.page(order, start, count);
-    Ok(TablePage { rows })
+    let index: Vec<u64> = (start..start + rows.len() as u64)
+        .map(|i| order.map_or(i, |o| o[i as usize]))
+        .collect();
+    Ok(TablePage { rows, index })
 }
 
 #[derive(Serialize)]
@@ -764,11 +886,21 @@ fn table_view_pos(
     native_row: u64,
     state: State<'_, AppState>,
 ) -> Result<ViewPos, String> {
+    let edits = edits_for(&state, &path, hdu);
     let guard = state.table_view.lock().unwrap();
     let view = guard.as_ref().filter(|v| v.path == path && v.hdu == hdu);
+    let find = |order: &[u64]| order.iter().position(|&r| r == native_row).map(|p| p as u64);
     let pos = match view.map(|v| &v.order) {
-        None | Some(None) => Some(native_row), // no cached view, or cached identity view
-        Some(Some(order)) => order.iter().position(|&r| r == native_row).map(|p| p as u64),
+        Some(None) => Some(native_row), // cached identity view
+        Some(Some(order)) => find(order),
+        // No cached view: the edited row order (if any) decides.
+        None => {
+            let nrows = resolve_table(&state, &path, hdu)?.open()?.nrows();
+            match edits.order(nrows) {
+                None => Some(native_row),
+                Some(order) => find(&order),
+            }
+        }
     };
     Ok(ViewPos { pos })
 }
@@ -784,11 +916,23 @@ async fn table_columns_f64(
     state: State<'_, AppState>,
 ) -> Result<Vec<Vec<f64>>, String> {
     let handle = resolve_table(&state, &path, hdu)?;
+    let edits = edits_for(&state, &path, hdu);
     let t0 = Instant::now();
     let out = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<Vec<f64>>, String> {
         let t = handle.open()?;
         // One sequential scan for all requested columns (see Table::extract_columns).
-        Ok(t.columns_f64(&cols))
+        let mut out = table::edit::Edited::new(&t, &edits).columns_f64(&cols);
+        // Deleted rows are gone: no overlay marker, no probe hit.
+        if edits.deleted.is_some() {
+            for v in &mut out {
+                for (r, x) in v.iter_mut().enumerate() {
+                    if edits.is_deleted(r as u64) {
+                        *x = f64::NAN;
+                    }
+                }
+            }
+        }
+        Ok(out)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -806,22 +950,30 @@ struct XmatchSummary {
     /// Synthetic path addressing the result in every table command.
     path: String,
     name: String,
-    /// Rows in the result (matched pairs, plus unmatched A rows for all1).
+    /// Rows in the result (depends on the join type).
     nrows: u64,
+    /// Matched pairs, and the distinct A / B rows taking part in them.
     matched: u64,
+    matched_a: u64,
+    matched_b: u64,
     total_a: u64,
+    total_b: u64,
     skipped_a: u64,
     skipped_b: u64,
     median_sep_arcsec: Option<f64>,
+    /// The result's columns: A's (`ncols_a` of them), then B's, then
+    /// Separation.
+    ncols_a: usize,
     columns: Vec<table::Column>,
 }
 
-/// Crossmatch two open catalogs by sky position (issue #10 mode 1): Best
-/// match within `radius_arcsec`, joined as `1and2` (matched pairs only) or
-/// `all1` (every A row, unmatched right sides null). The result is a derived
-/// table addressed by the returned synthetic path; all table commands serve
-/// it. Off-thread: reads two whole position columns per side + builds the
-/// k-d tree.
+/// Crossmatch two open catalogs by sky position (issue #10 mode 1), TOPCAT
+/// style. `mode`: `best` (best for each A row), `best2` (best for each B
+/// row), `symmetric` (best, one-to-one), `all` (every pair within the
+/// radius). `join`: `1and2`, `all1`, `all2`, `1or2`, `1not2`, `2not1` (see
+/// `table::join::JoinType`). The result is a derived table addressed by the
+/// returned synthetic path; all table commands serve it. Off-thread: reads
+/// two whole position columns per side + builds the k-d tree.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn xmatch_tables(
@@ -834,6 +986,7 @@ async fn xmatch_tables(
     ra_col_b: usize,
     dec_col_b: usize,
     radius_arcsec: f64,
+    mode: String,
     join: String,
     state: State<'_, AppState>,
 ) -> Result<XmatchSummary, String> {
@@ -843,19 +996,26 @@ async fn xmatch_tables(
     if !(radius_arcsec.is_finite() && radius_arcsec > 0.0) {
         return Err("match radius must be a positive number of arcsec".into());
     }
-    let all1 = match join.as_str() {
-        "1and2" => false,
-        "all1" => true,
-        other => return Err(format!("unknown join type {other:?} (use 1and2 or all1)")),
+    let join_type = table::join::JoinType::parse(&join).ok_or_else(|| {
+        format!("unknown join type {join:?} (use 1and2, all1, all2, 1or2, 1not2 or 2not1)")
+    })?;
+    let match_mode = match mode.as_str() {
+        "best" => xmatch::MatchMode::Best,
+        "best2" => xmatch::MatchMode::Best2,
+        "symmetric" => xmatch::MatchMode::BestSymmetric,
+        "all" => xmatch::MatchMode::All,
+        other => return Err(format!("unknown match mode {other:?} (use best, best2, symmetric or all)")),
     };
     let file_a = lookup(&state, &path_a)?;
     let file_b = lookup(&state, &path_b)?;
     // Pin the parents for the DerivedDef (the closure consumes the others).
     let (parent_a, parent_b) = (file_a.clone(), file_b.clone());
     let cache = state.col_cache.clone();
+    // Parents' session edits: deleted rows and cleared positions don't match.
+    let (edits_a, edits_b) = (edits_for(&state, &path_a, hdu_a), edits_for(&state, &path_b, hdu_b));
 
     let t0 = Instant::now();
-    let (rows, matched, total_a, skipped_a, skipped_b, median, col_hits) =
+    let (rows, matched, matched_a, matched_b, total_a, total_b, skipped_a, skipped_b, median, col_hits) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let ta = table::Table::open(&file_a, hdu_a)?;
             let tb = table::Table::open(&file_b, hdu_b)?;
@@ -867,11 +1027,21 @@ async fn xmatch_tables(
                 cells.iter().map(|c| c.as_f64()).collect()
             };
             let got_a =
-                cached_columns(&cache, &ta, &path_a, hdu_a, &[ra_col_a, dec_col_a], &mut hits);
+                edited_columns(&cache, &ta, &edits_a, &path_a, hdu_a, &[ra_col_a, dec_col_a], &mut hits);
             let got_b =
-                cached_columns(&cache, &tb, &path_b, hdu_b, &[ra_col_b, dec_col_b], &mut hits);
-            let (ra_a, dec_a) = (f64s(&got_a[0]), f64s(&got_a[1]));
-            let (ra_b, dec_b) = (f64s(&got_b[0]), f64s(&got_b[1]));
+                edited_columns(&cache, &tb, &edits_b, &path_b, hdu_b, &[ra_col_b, dec_col_b], &mut hits);
+            let (mut ra_a, mut dec_a) = (f64s(&got_a[0]), f64s(&got_a[1]));
+            let (mut ra_b, mut dec_b) = (f64s(&got_b[0]), f64s(&got_b[1]));
+            for (e, ra, dec) in [(&edits_a, &mut ra_a, &mut dec_a), (&edits_b, &mut ra_b, &mut dec_b)] {
+                if e.deleted.is_some() {
+                    for r in 0..ra.len() {
+                        if e.is_deleted(r as u64) {
+                            ra[r] = f64::NAN;
+                            dec[r] = f64::NAN;
+                        }
+                    }
+                }
+            }
 
             let result = xmatch::crossmatch(
                 &ra_a,
@@ -879,33 +1049,42 @@ async fn xmatch_tables(
                 &ra_b,
                 &dec_b,
                 radius_arcsec / 3600.0,
-                xmatch::MatchMode::Best,
+                match_mode,
             );
             let matched = result.pairs.len() as u64;
             let mut seps: Vec<f64> = result.pairs.iter().map(|p| p.sep_deg).collect();
             seps.sort_by(f64::total_cmp);
             let median = (!seps.is_empty()).then(|| seps[seps.len() / 2] * 3600.0);
 
-            let rows: Vec<table::join::JoinRow> = if all1 {
-                // Every A row in native order; Best gives ≤1 pair per A row.
-                let mut by_a: Vec<Option<(u64, f64)>> = vec![None; ta.nrows as usize];
-                for p in &result.pairs {
-                    by_a[p.a as usize] = Some((p.b, p.sep_deg));
-                }
-                (0..ta.nrows)
-                    .map(|a| match by_a[a as usize] {
-                        Some((b, s)) => table::join::JoinRow { a, b: Some(b), sep_deg: Some(s) },
-                        None => table::join::JoinRow { a, b: None, sep_deg: None },
-                    })
-                    .collect()
-            } else {
-                result
-                    .pairs
-                    .iter()
-                    .map(|p| table::join::JoinRow { a: p.a, b: Some(p.b), sep_deg: Some(p.sep_deg) })
-                    .collect()
+            let triples: Vec<(u64, u64, f64)> =
+                result.pairs.iter().map(|p| (p.a, p.b, p.sep_deg)).collect();
+            let mut rows = table::join::build_rows(&triples, ta.nrows, tb.nrows, join_type);
+            // Deleted rows never pair (NaN position); drop their unmatched rows too.
+            if edits_a.deleted.is_some() || edits_b.deleted.is_some() {
+                rows.retain(|r| {
+                    !r.a.is_some_and(|a| edits_a.is_deleted(a)) && !r.b.is_some_and(|b| edits_b.is_deleted(b))
+                });
+            }
+            let (del_a, del_b) = (edits_a.deleted_count(), edits_b.deleted_count());
+            let distinct = |mut v: Vec<u64>| {
+                v.sort_unstable();
+                v.dedup();
+                v.len() as u64
             };
-            Ok((rows, matched, ta.nrows, result.skipped_a as u64, result.skipped_b as u64, median, hits.join("+")))
+            let matched_a = distinct(result.pairs.iter().map(|p| p.a).collect());
+            let matched_b = distinct(result.pairs.iter().map(|p| p.b).collect());
+            Ok((
+                rows,
+                matched,
+                matched_a,
+                matched_b,
+                ta.nrows - del_a,
+                tb.nrows - del_b,
+                result.skipped_a as u64 - del_a,
+                result.skipped_b as u64 - del_b,
+                median,
+                hits.join("+"),
+            ))
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -923,6 +1102,7 @@ async fn xmatch_tables(
         rows,
     });
     let nrows = def.rows.len() as u64;
+    let ncols_a = table::Table::open(&def.left.0, def.left.1)?.columns.len();
     let columns = TableHandle::Derived(def.clone()).open()?.columns().to_vec();
     state.derived.lock().unwrap().insert(path.clone(), def);
     eprintln!(
@@ -939,22 +1119,235 @@ async fn xmatch_tables(
         name,
         nrows,
         matched,
+        matched_a,
+        matched_b,
         total_a,
+        total_b,
         skipped_a,
         skipped_b,
         median_sep_arcsec: median,
+        ncols_a,
         columns,
     })
 }
 
+/// The row list an export writes when it differs from the table's edited
+/// order: the cached sort/filter view when `use_view` (and one is built for
+/// this table). `None` → the caller uses `EditState::order` (every
+/// non-deleted row, in the custom/file order).
+fn export_rows_for(state: &State<'_, AppState>, path: &str, hdu: usize, use_view: bool) -> Option<Vec<u64>> {
+    if !use_view {
+        return None;
+    }
+    let guard = state.table_view.lock().unwrap();
+    guard
+        .as_ref()
+        .filter(|v| v.path == path && v.hdu == hdu)
+        .and_then(|v| v.order.clone())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum EditReq {
+    /// Delete the rows at these view positions (inclusive ranges).
+    DeleteRows { ranges: Vec<[u64; 2]> },
+    /// Clear (make undefined) the cells at these view rows × column indices.
+    ClearCells { ranges: Vec<[u64; 2]>, cols: Vec<usize> },
+    /// Move the rows at these view positions to just before view position
+    /// `to` (`to` = row count → after the last row).
+    MoveRows { ranges: Vec<[u64; 2]>, to: u64 },
+    /// Type/paste text into a block of cells: `values[i][j]` goes to view
+    /// row `row + i`, column `cols[j]`. Blank text clears the cell. Rows
+    /// past the end of the view are dropped (and reported).
+    SetCells { row: u64, cols: Vec<usize>, values: Vec<Vec<String>> },
+    /// Append a generated index column (native row index).
+    AddIndexColumn,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EditResult {
+    /// Rows or cells affected.
+    count: u64,
+    /// The column list changed (re-fetch it).
+    columns_changed: bool,
+    /// Name of an added index column.
+    name: Option<String>,
+    /// Pasted rows that fell past the end of the view (not applied).
+    dropped: u64,
+}
+
+/// Apply one session edit to a table (see `table::edit`). Positions are in
+/// the current sort/filter view (the one `table_view` last built for this
+/// table). The previous state is kept for `table_undo`. Invalidates the
+/// cached view: the frontend rebuilds it after every edit.
+#[tauri::command]
+fn table_edit(path: String, hdu: usize, op: EditReq, state: State<'_, AppState>) -> Result<EditResult, String> {
+    let handle = resolve_table(&state, &path, hdu)?;
+    let t = handle.open()?;
+    let nrows = t.nrows();
+    let key = edit_key(&path, hdu);
+    let mut all = state.edits.lock().unwrap();
+    let entry = all.entry(key).or_default();
+    let mut next = (*entry.cur).clone();
+
+    // The rows as currently shown.
+    let shown: Vec<u64> = {
+        let guard = state.table_view.lock().unwrap();
+        match guard.as_ref().filter(|v| v.path == path && v.hdu == hdu) {
+            Some(TableView { order: Some(o), .. }) => o.clone(),
+            _ => next.order(nrows).unwrap_or_else(|| (0..nrows).collect()),
+        }
+    };
+    let natives = |ranges: &[[u64; 2]]| -> Result<Vec<u64>, String> {
+        let mut out = Vec::new();
+        for &[lo, hi] in ranges {
+            if lo > hi || hi as usize >= shown.len() {
+                return Err(format!("rows {lo}..{hi} are outside the view ({} rows)", shown.len()));
+            }
+            out.extend_from_slice(&shown[lo as usize..=hi as usize]);
+        }
+        Ok(out)
+    };
+    let mut result = EditResult { count: 0, columns_changed: false, name: None, dropped: 0 };
+    match op {
+        EditReq::DeleteRows { ranges } => {
+            result.count = next.delete_rows(nrows, &natives(&ranges)?);
+        }
+        EditReq::ClearCells { ranges, cols } => {
+            let n_src = t.columns().len();
+            if let Some(c) = cols.iter().find(|&&c| c >= n_src + next.index_cols.len()) {
+                return Err(format!("column {c} out of range"));
+            }
+            // Generated index columns hold row identity: never cleared.
+            let cols: Vec<usize> = cols.into_iter().filter(|&c| c < n_src).collect();
+            if cols.is_empty() {
+                return Err("index columns can't be cleared".to_string());
+            }
+            let rows = natives(&ranges)?;
+            next.clear_cells(nrows, &rows, &cols);
+            result.count = rows.len() as u64 * cols.len() as u64;
+        }
+        EditReq::SetCells { row, cols, values } => {
+            let n_src = t.columns().len();
+            let n_all = n_src + next.index_cols.len();
+            if let Some(c) = cols.iter().find(|&&c| c >= n_all) {
+                return Err(format!("column {c} out of range"));
+            }
+            if cols.iter().all(|&c| c >= n_src) {
+                return Err("index columns hold each row's file index; they can't be edited".to_string());
+            }
+            let columns = t.columns();
+            let mut cells = Vec::new();
+            for (i, line) in values.iter().enumerate() {
+                let Some(&native) = shown.get(row as usize + i) else {
+                    result.dropped = (values.len() - i) as u64;
+                    break;
+                };
+                for (j, text) in line.iter().enumerate() {
+                    let Some(&c) = cols.get(j) else { break };
+                    if c >= n_src {
+                        continue; // index columns: skipped
+                    }
+                    let v = table::edit::parse_cell(&columns[c], text)
+                        .map_err(|e| format!("row {}: {e}", row as usize + i))?;
+                    cells.push((native, c, v));
+                }
+            }
+            if cells.is_empty() {
+                return Err("nothing to paste here".to_string());
+            }
+            result.count = cells.len() as u64;
+            next.set_cells(nrows, cells);
+        }
+        EditReq::MoveRows { ranges, to } => {
+            if to as usize > shown.len() {
+                return Err("drop position is outside the view".to_string());
+            }
+            let moved = natives(&ranges)?;
+            next.move_rows(nrows, &shown, &moved, to as usize);
+            result.count = moved.len() as u64;
+        }
+        EditReq::AddIndexColumn => {
+            result.name = Some(next.add_index_column(t.columns()));
+            result.columns_changed = true;
+        }
+    }
+    let prev = std::mem::replace(&mut entry.cur, Arc::new(next));
+    entry.undo.push(prev);
+    if entry.undo.len() > MAX_UNDO {
+        entry.undo.remove(0);
+    }
+    drop(all);
+    invalidate_view(&state, &path, hdu);
+    Ok(result)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UndoResult {
+    undone: bool,
+    columns_changed: bool,
+}
+
+/// Undo the table's last session edit.
+#[tauri::command]
+fn table_undo(path: String, hdu: usize, state: State<'_, AppState>) -> UndoResult {
+    let mut all = state.edits.lock().unwrap();
+    let Some(entry) = all.get_mut(&edit_key(&path, hdu)) else {
+        return UndoResult { undone: false, columns_changed: false };
+    };
+    let Some(prev) = entry.undo.pop() else {
+        return UndoResult { undone: false, columns_changed: false };
+    };
+    let columns_changed = prev.index_cols.len() != entry.cur.index_cols.len();
+    entry.cur = prev;
+    drop(all);
+    invalidate_view(&state, &path, hdu);
+    UndoResult { undone: true, columns_changed }
+}
+
+/// The system clipboard as text, for pasting into a table. Read natively:
+/// WebKit's `navigator.clipboard.readText` pops a "Paste" confirmation
+/// bubble for content copied from other apps.
+#[tauri::command]
+async fn clipboard_text() -> Result<String, String> {
+    let attempts: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbpaste", &[])]
+    } else {
+        &[("wl-paste", &["--no-newline"]), ("xclip", &["-selection", "clipboard", "-o"])]
+    };
+    let mut last = String::from("no clipboard tool");
+    for (cmd, args) in attempts {
+        // UTF-8 locale: apps launched from Finder have no LANG, and pbpaste
+        // then transcodes non-ASCII text to MacRoman.
+        match std::process::Command::new(cmd).args(*args).env("LANG", "en_US.UTF-8").output() {
+            Ok(out) if out.status.success() => return Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+            Ok(out) => last = format!("{cmd}: {}", String::from_utf8_lossy(&out.stderr).trim()),
+            Err(e) => last = format!("{cmd}: {e}"),
+        }
+    }
+    Err(format!("can't read the clipboard ({last})"))
+}
+
+/// Forget the cached view of a table whose rows just changed.
+fn invalidate_view(state: &State<'_, AppState>, path: &str, hdu: usize) {
+    let mut guard = state.table_view.lock().unwrap();
+    if guard.as_ref().is_some_and(|v| v.path == path && v.hdu == hdu) {
+        *guard = None;
+    }
+}
+
 /// Export a table — real or derived, mapped through the currently cached
-/// sort/filter view when `use_view` — as a standalone FITS BINTABLE.
+/// sort/filter view when `use_view` — as a standalone FITS BINTABLE. `cols`
+/// limits/reorders the columns (`None` = all, in native order).
 #[tauri::command]
 async fn export_table(
     path: String,
     hdu: usize,
     out_path: String,
     use_view: bool,
+    cols: Option<Vec<usize>>,
     state: State<'_, AppState>,
 ) -> Result<u64, String> {
     let handle = resolve_table(&state, &path, hdu)?;
@@ -962,29 +1355,59 @@ async fn export_table(
         TableHandle::Derived(d) => Some(d.name.clone()),
         TableHandle::Fits(f, h) => f.hdu(*h).ok().and_then(|i| i.name.clone()),
     };
-    let view: Option<Vec<u64>> = if use_view {
-        let guard = state.table_view.lock().unwrap();
-        guard
-            .as_ref()
-            .filter(|v| v.path == path && v.hdu == hdu)
-            .and_then(|v| v.order.clone())
-    } else {
-        None
-    };
+    let edits = edits_for(&state, &path, hdu);
+    let view = export_rows_for(&state, &path, hdu, use_view);
 
     let t0 = Instant::now();
     let out2 = out_path.clone();
     let written = tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
         let out = std::path::Path::new(&out_path);
-        match handle.open()? {
-            OpenTable::Fits(t) => table::write::export_view(&t, view.as_deref(), extname.as_deref(), out),
-            OpenTable::Joined(j) => j.export(view.as_deref(), extname.as_deref(), out),
+        let t = handle.open()?;
+        let view = view.or_else(|| edits.order(t.nrows()));
+        let (rows, cols, ext) = (view.as_deref(), cols.as_deref(), extname.as_deref());
+        match t {
+            OpenTable::Fits(t) => table::write::export_rows(&t, rows, cols, Some(&edits), ext, out),
+            OpenTable::Joined(j) => table::write::export_rows(&j, rows, cols, Some(&edits), ext, out),
         }
     })
     .await
     .map_err(|e| e.to_string())??;
     eprintln!(
         "[voyager] export_table → {} ({} rows in {:.1} ms)",
+        out2,
+        written,
+        t0.elapsed().as_secs_f64() * 1e3
+    );
+    Ok(written)
+}
+
+/// Export a table — real or derived — as CSV: only `cols`, in that order
+/// (the frontend's visible columns), mapped through the currently cached
+/// sort/filter view when `use_view`.
+#[tauri::command]
+async fn export_table_csv(
+    path: String,
+    hdu: usize,
+    out_path: String,
+    cols: Vec<usize>,
+    use_view: bool,
+    state: State<'_, AppState>,
+) -> Result<u64, String> {
+    let handle = resolve_table(&state, &path, hdu)?;
+    let edits = edits_for(&state, &path, hdu);
+    let view = export_rows_for(&state, &path, hdu, use_view);
+    let t0 = Instant::now();
+    let out2 = out_path.clone();
+    let written = tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
+        let t = handle.open()?;
+        let view = view.or_else(|| edits.order(t.nrows()));
+        let t = table::edit::Edited::new(&t, &edits);
+        table::csv::export_csv(&t, &cols, view.as_deref(), std::path::Path::new(&out_path))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    eprintln!(
+        "[voyager] export_table_csv → {} ({} rows in {:.1} ms)",
         out2,
         written,
         t0.elapsed().as_secs_f64() * 1e3
@@ -1070,6 +1493,8 @@ fn close_fits(path: String, state: State<'_, AppState>) {
     state.files.lock().unwrap().remove(&path);
     state.derived.lock().unwrap().remove(&path);
     state.col_cache.lock().unwrap().purge_path(&path);
+    let prefix = format!("{path}#");
+    state.edits.lock().unwrap().retain(|k, _| !k.starts_with(&prefix));
 }
 
 /// Frontend calls this once on startup to collect files that arrived via
@@ -1153,6 +1578,10 @@ pub fn run() {
             table_columns_f64,
             xmatch_tables,
             export_table,
+            export_table_csv,
+            table_edit,
+            table_undo,
+            clipboard_text,
             parse_coord,
             close_fits,
             take_pending_opens,
