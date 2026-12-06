@@ -5,6 +5,20 @@
 > history lives in `git log`. New feature ideas go to `BACKLOG.md`, durable
 > decisions with rationale to `CLAUDE.md`.
 
+## Preferences panel + zoom-to-cursor + pan cursor — PR #26 (H. Akins), merged with main 2026-12-06
+
+Merge note: main's global flat-checkbox rules (`input[type="checkbox"]`) outranked `.prefs-switch`, so they now exclude it via `:not(.prefs-switch)`.
+
+- **Prefs store**: `src/prefs.ts` keeps preferences in localStorage (`voyager.prefs`, JSON), with typed `getPref`/`setPref`/`onPrefChange`. Code reads a pref where it uses it, so a change applies to every frame at once.
+- **Adding a pref**: add a field to `Prefs` and `DEFAULTS`, a validator line in `load`, and a `PREF_DEFS` entry (section, label, help, keywords; `kind: "toggle"` for booleans). New sections go in `PREF_SECTIONS`. The panel needs no other change. Other control kinds (choice, number) aren't built yet.
+- **Panel** (`src/prefspanel.ts`, `PreferencesPanel`):
+  - It opens from **Voyager → Preferences… ⌘,**. `app_menu` in lib.rs is Tauri's `Menu::default` with the item inserted after About, and the menu event emits `voyager://open-preferences`. A frontend ⌘, keydown is a fallback.
+  - Layout: a floating sheet over a dimmed backdrop, a section sidebar, and a search box that takes focus on open.
+  - Search ANDs whitespace-separated terms over section, label, help and keywords. Results from all sections are listed under section headings, with `<mark>` highlights and per-section counts in the sidebar.
+  - Keys: Esc clears the search, then closes; ⌘, and ⌘W close; ⌘F focuses search. A capture-phase keydown stops app shortcuts (g/b/[/]/Delete/⌘Z) from reaching the image while the panel is open.
+- **zoomToCursor** (Navigation, default `false`, which keeps Ansh's view-center zoom): the wheel handler takes the image point under the cursor, changes the scale, then shifts `cx/cy` so that point stays under the cursor. Going through `toImage` keeps it correct under view rotation, and WCS lock propagates through `emitCamera`.
+- **Cursor**: a pan drag (left in Pan, ⌥/right-drag in edit tools) shows `grabbing` until release. pointerup then re-runs `updateHover`. Idle stays the CSS crosshair, for precise readout.
+
 ## M4 table polish (#2) + M5 match modes (#10) — branch `issue-2-m4-polish` (PR #27), round 4 user-verified 2026-12-06, merged
 
 Round 3 results (user, 2026-12-05): all 9 checks passed. Requested fixes: the gutter's FILTER label was clipped; ⌘⌫ on a single cell deleted its row; a flicker after moving rows; the ″ after the search radius sat too far from the number. New asks: ⌘V paste and double-click cell editing.

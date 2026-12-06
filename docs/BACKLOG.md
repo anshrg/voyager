@@ -77,7 +77,8 @@ anything. Promote items into a milestone deliberately, not casually.
 - Region tool bar v2: configurable single-letter tool shortcuts (user wants
   them configurable; left out of v1).
 - Preference: filled lasso preview (closed + tinted while drawing) — parked
-  as an optional user preference (issue #21); default is outline only.
+  as an optional user preference (issue #21); default is outline only. Now
+  just a `PREF_DEFS` entry in `src/prefs.ts` (Preferences panel, ⌘,).
 - Region text label size option (fixed 11px now).
 
 ## From M4 implementation (parked, not blocking)
@@ -189,10 +190,9 @@ anything. Promote items into a milestone deliberately, not casually.
     pan still mirrored. Needs a parity flip in the shader/overlay (a sign on the
     x axis) keyed off sign(det CD). Same-parity pairs (the common JWST case)
     are fully aligned.
-  - **Zoom center-vs-cursor setting (user request 2026-07-05)**: wheel zoom now
-    always zooms to the view center (was zoom-to-cursor). Make it a user
-    preference (persisted) — the cursor-anchor math is in git history
-    (`viewer.ts` wheel handler before this change) if reinstated as an option.
+  - ~~**Zoom center-vs-cursor setting (user request 2026-07-05)**~~ **DONE
+    2026-12-03**: Preferences panel (⌘,) → Navigation, persisted in
+    `src/prefs.ts`; default stays view-center.
   - **Many-frame scaling** — WKWebView caps ~16 simultaneous WebGL contexts;
     one Viewer/context per frame (lazy-created, `WEBGL_lose_context` on close)
     is fine for a handful. If a user opens many, pool/destroy off-screen

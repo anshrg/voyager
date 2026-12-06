@@ -1526,12 +1526,38 @@ fn dispatch_open(app: &tauri::AppHandle, path: String) {
     let _ = app.emit("voyager://open-request", path);
 }
 
+const PREFERENCES_MENU_ID: &str = "voyager.preferences";
+
+/// Tauri's default menu (keeps Edit → copy/paste, Window, …) plus
+/// "Preferences… ⌘," in the app menu after About, as on any macOS app.
+/// The frontend opens the panel on `voyager://open-preferences`.
+fn app_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    let menu = Menu::default(app)?;
+    let prefs = MenuItem::with_id(app, PREFERENCES_MENU_ID, "Preferences…", true, Some("CmdOrCtrl+,"))?;
+    if let Some(first) = menu.items()?.first().and_then(|m| m.as_submenu().cloned()) {
+        if cfg!(target_os = "macos") {
+            // [About, ─, Services, …] → [About, ─, Preferences…, ─, Services, …]
+            first.insert_items(&[&prefs, &PredefinedMenuItem::separator(app)?], 2)?;
+        } else {
+            first.prepend(&prefs)?;
+        }
+    }
+    Ok(menu)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
+        .menu(app_menu)
+        .on_menu_event(|app, event| {
+            if event.id() == PREFERENCES_MENU_ID {
+                let _ = app.emit("voyager://open-preferences", ());
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             open_fits,
             get_header,
