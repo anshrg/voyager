@@ -288,6 +288,39 @@ def expectations(hdul: fits.HDUList, path: Path) -> dict:
             return int(v)
         return v
 
+    def cone_checks(cat):
+        from astropy.coordinates import SkyCoord
+        import astropy.units as u
+
+        pos = SkyCoord(np.asarray(cat["RA"]) * u.deg, np.asarray(cat["DEC"]) * u.deg)
+        out = []
+        for ra0, dec0, r_arcsec, shape in [
+            (150.1, 2.2, 300.0, "circle"),
+            (150.1, 2.2, 300.0, "box"),
+            # Tight circle next to a real source (row 7).
+            (float(cat["RA"][7]) + 0.002, float(cat["DEC"][7]), 30.0, "circle"),
+        ]:
+            c = SkyCoord(ra0 * u.deg, dec0 * u.deg)
+            sep = c.separation(pos).deg
+            r = r_arcsec / 3600.0
+            if shape == "circle":
+                inside = sep <= r
+            else:
+                dlon, dlat = c.spherical_offsets_to(pos)
+                inside = (np.abs(dlon.deg) <= r) & (np.abs(dlat.deg) <= r)
+            rows = sorted(np.flatnonzero(inside).tolist(), key=lambda i: (sep[i], i))
+            out.append(
+                {
+                    "ra": ra0,
+                    "dec": dec0,
+                    "radius_arcsec": r_arcsec,
+                    "shape": shape,
+                    "rows": [int(i) for i in rows],
+                    "sep_deg": [float(sep[i]) for i in rows],
+                }
+            )
+        return out
+
     cat = hdul[2].data
     flux = np.asarray(cat["FLUX"])
     names = [cell_val(n) for n in np.asarray(cat["NAME"])]
@@ -321,6 +354,26 @@ def expectations(hdul: fits.HDUList, path: Path) -> dict:
             {"col": 4, "query": "src_001", "count": sum(1 for n in names if "src_001" in n.lower())},
             {"col": 1, "query": ">150.1", "count": int(np.sum(ra > 150.1))},
         ],
+        # Coordinate filter (table coord search → "Filter"): rows inside a
+        # circle (astropy separation) or a box (|offset lon|, |offset lat| ≤ r
+        # via spherical_offsets_to), nearest first, ties by row index.
+        "cones": cone_checks(cat),
+        # Per-column filters are ANDed (TOPCAT header-filter row): RA > 150.1
+        # and FLUX in [-0.5, 1.5], sorted by FLUX descending → full row order.
+        "combined": {
+            "filters": [
+                {"col": 1, "query": ">150.1"},
+                {"col": 3, "query": "-0.5..1.5"},
+            ],
+            "sort": {"col": 3, "desc": True},
+            "rows": [
+                int(i)
+                for i in np.argsort(
+                    np.where((ra > 150.1) & (flux >= -0.5) & (flux <= 1.5), flux, np.nan),
+                    kind="stable",
+                )[: int(np.sum((ra > 150.1) & (flux >= -0.5) & (flux <= 1.5)))][::-1]
+            ],
+        },
     }
 
     at = hdul[6].data

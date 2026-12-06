@@ -325,6 +325,8 @@ export interface TableColumn {
   repeat: number;
   /** Scalar numeric/logical/string columns can drive a sort. */
   sortable: boolean;
+  /** Cells can be typed into / pasted over (not vectors or INDEX columns). */
+  editable: boolean;
 }
 
 /** One cell: a bare number/string/bool, or null for blank/NaN. */
@@ -332,6 +334,8 @@ export type TableCell = number | string | boolean | null;
 
 export interface TablePage {
   rows: TableCell[][];
+  /** Native (file) row index of each returned row. */
+  index: number[];
 }
 
 export interface TableSort {
@@ -344,19 +348,33 @@ export interface TableFilter {
   query: string;
 }
 
+/** Sky-region filter: rows whose (raCol, decCol) fall inside a circle of
+ *  radius `radiusArcsec` (or a box of half-width `radiusArcsec`, north up)
+ *  around (ra, dec). With no column sort, rows come out nearest first. */
+export interface TableCone {
+  raCol: number;
+  decCol: number;
+  ra: number;
+  dec: number;
+  radiusArcsec: number;
+  shape: "circle" | "box";
+}
+
 export function tableColumns(path: string, hdu: number): Promise<TableColumn[]> {
   return invoke<TableColumn[]>("table_columns", { path, hdu });
 }
 
 /** Build the sort/filter view; returns the resulting row count. Must be
- *  called before tableRows whenever the sort/filter (or HDU) changes. */
+ *  called before tableRows whenever the sort/filters (or HDU) change.
+ *  Per-column filters are ANDed; an empty list means unfiltered. */
 export async function tableView(
   path: string,
   hdu: number,
   sort: TableSort | null,
-  filter: TableFilter | null,
+  filters: TableFilter[],
+  cone: TableCone | null = null,
 ): Promise<number> {
-  const r = await invoke<{ nrows: number }>("table_view", { path, hdu, sort, filter });
+  const r = await invoke<{ nrows: number }>("table_view", { path, hdu, sort, filters, cone });
   return r.nrows;
 }
 
@@ -386,6 +404,42 @@ export async function tableViewPos(
   return r.pos;
 }
 
+/** View positions as inclusive [lo, hi] ranges. */
+export type ViewRanges = Array<[number, number]>;
+
+/** A session edit (the file on disk is never modified). Positions refer to
+ *  the view `tableView` last built for this table. */
+export type TableEditOp =
+  | { kind: "deleteRows"; ranges: ViewRanges }
+  | { kind: "clearCells"; ranges: ViewRanges; cols: number[] }
+  | { kind: "moveRows"; ranges: ViewRanges; to: number }
+  /** values[i][j] → view row `row + i`, column `cols[j]` ("" clears). */
+  | { kind: "setCells"; row: number; cols: number[]; values: string[][] }
+  | { kind: "addIndexColumn" };
+
+export interface TableEditResult {
+  count: number;
+  columnsChanged: boolean;
+  name: string | null;
+  /** setCells: pasted rows past the end of the view (not applied). */
+  dropped: number;
+}
+
+/** Apply a session edit; the cached view is invalidated (rebuild it). */
+export function tableEdit(path: string, hdu: number, op: TableEditOp): Promise<TableEditResult> {
+  return invoke<TableEditResult>("table_edit", { path, hdu, op });
+}
+
+/** The system clipboard as text (read natively — no WebKit paste prompt). */
+export function clipboardText(): Promise<string> {
+  return invoke<string>("clipboard_text");
+}
+
+/** Undo the table's last session edit. */
+export function tableUndo(path: string, hdu: number): Promise<{ undone: boolean; columnsChanged: boolean }> {
+  return invoke<{ undone: boolean; columnsChanged: boolean }>("table_undo", { path, hdu });
+}
+
 /** Whole numeric columns as f64 arrays (native row order; NaN for blank /
  *  non-numeric). Used to bulk-project catalog RA/Dec onto an image frame. */
 export function tableColumnsF64(
@@ -403,19 +457,32 @@ export function tableColumnsF64(
 export interface XmatchSummary {
   path: string;
   name: string;
-  /** Result row count (matched pairs, plus unmatched A rows for "all1"). */
+  /** Result row count (depends on the join type). */
   nrows: number;
+  /** Matched pairs, and the distinct A / B rows taking part in them. */
   matched: number;
+  matchedA: number;
+  matchedB: number;
   totalA: number;
+  totalB: number;
   skippedA: number;
   skippedB: number;
   medianSepArcsec: number | null;
+  /** Columns are A's (`ncolsA`), then B's, then Separation. */
+  ncolsA: number;
   columns: TableColumn[];
 }
 
-/** Crossmatch two open catalogs by sky position: Best match within
- *  `radiusArcsec`, joined as "1and2" (matched pairs only) or "all1" (every
- *  A row, unmatched right sides null). The result is a derived in-memory
+/** TOPCAT pair-match modes: best for each A row, best for each B row,
+ *  best one-to-one (symmetric), or every pair within the radius. */
+export type XmatchMode = "best" | "best2" | "symmetric" | "all";
+/** TOPCAT join types: 1 and 2, all from 1, all from 2, 1 or 2, 1 not 2,
+ *  2 not 1. */
+export type XmatchJoin = "1and2" | "all1" | "all2" | "1or2" | "1not2" | "2not1";
+
+/** Crossmatch two open catalogs by sky position within `radiusArcsec`
+ *  (TOPCAT pair match: `mode` picks the pairs, `join` which rows to keep;
+ *  an unmatched side's cells are null). The result is a derived in-memory
  *  table served by all the table_* commands under the returned path. */
 export function xmatchTables(args: {
   pathA: string;
@@ -427,26 +494,49 @@ export function xmatchTables(args: {
   raColB: number;
   decColB: number;
   radiusArcsec: number;
-  join: "1and2" | "all1";
+  mode: XmatchMode;
+  join: XmatchJoin;
 }): Promise<XmatchSummary> {
   return invoke<XmatchSummary>("xmatch_tables", { ...args });
 }
 
 /** Export a table — real or derived, through the current sort/filter view
- *  when `useView` — as a standalone FITS BINTABLE. Returns rows written. */
+ *  when `useView` — as a standalone FITS BINTABLE: `cols` (indices, in that
+ *  order) or every column when null. Returns rows written. */
 export function exportTable(
   path: string,
   hdu: number,
   outPath: string,
   useView: boolean,
+  cols: number[] | null = null,
 ): Promise<number> {
-  return invoke<number>("export_table", { path, hdu, outPath, useView });
+  return invoke<number>("export_table", { path, hdu, outPath, useView, cols });
+}
+
+/** Export a table as CSV: only `cols` (column indices, in that order),
+ *  through the current sort/filter view when `useView`. Returns rows written. */
+export function exportTableCsv(
+  path: string,
+  hdu: number,
+  outPath: string,
+  cols: number[],
+  useView: boolean,
+): Promise<number> {
+  return invoke<number>("export_table_csv", { path, hdu, outPath, cols, useView });
 }
 
 /** Parse a coordinate string (sexagesimal or decimal degrees) into RA/Dec,
  *  with no WCS involved — for the table probe box on image-less catalogs. */
 export function parseCoord(query: string): Promise<{ ra: number; dec: number }> {
   return invoke<{ ra: number; dec: number }>("parse_coord", { query });
+}
+
+export async function pickCsvSavePath(defaultPath?: string): Promise<string | null> {
+  const selected = await saveDialog({
+    defaultPath,
+    filters: [{ name: "CSV", extensions: ["csv"] }],
+  });
+  return typeof selected === "string" ? selected : null;
 }
 
 export async function pickFitsSavePath(defaultPath?: string): Promise<string | null> {

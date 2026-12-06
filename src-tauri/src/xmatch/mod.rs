@@ -21,18 +21,28 @@ pub struct Pair {
     pub sep_deg: f64,
 }
 
-/// Match semantics. `Best`: each A row pairs with its nearest B row within
-/// the radius (a B row may appear multiple times) — TOPCAT "Best match for
-/// each Table 1 row". `All`: every A–B pair within the radius.
+/// Match semantics, mirroring TOPCAT's pair-match options so results compare
+/// side by side:
+/// - `Best`: each A row pairs with its nearest B row within the radius (a B
+///   row may appear multiple times) — "Best match for each Table 1 row".
+/// - `Best2`: each B row pairs with its nearest A row — "Best match for each
+///   Table 2 row". Pairs come back ordered by A row like the others.
+/// - `BestSymmetric`: one-to-one — all candidate pairs within the radius are
+///   taken greedily in order of increasing separation, and a row used by one
+///   pair can't appear in another — "Best match, symmetric". Separation ties
+///   break by (A row, B row) so the result is deterministic.
+/// - `All`: every A–B pair within the radius — "All matches".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchMode {
     Best,
+    Best2,
+    BestSymmetric,
     All,
 }
 
 #[derive(Debug)]
 pub struct MatchResult {
-    /// Matched pairs, ordered by A row (Best) or (A row, separation) (All).
+    /// Matched pairs, ordered by A row, then separation, then B row.
     pub pairs: Vec<Pair>,
     /// Rows skipped for non-finite coordinates, per side.
     pub skipped_a: usize,
@@ -49,6 +59,16 @@ pub fn crossmatch(
     radius_deg: f64,
     mode: MatchMode,
 ) -> MatchResult {
+    if mode == MatchMode::Best2 {
+        // Nearest A for each B: the same query with the roles swapped.
+        let mut r = crossmatch(ra_b, dec_b, ra_a, dec_a, radius_deg, MatchMode::Best);
+        for p in &mut r.pairs {
+            std::mem::swap(&mut p.a, &mut p.b);
+        }
+        std::mem::swap(&mut r.skipped_a, &mut r.skipped_b);
+        sort_pairs(&mut r.pairs);
+        return r;
+    }
     let index = SkyIndex::build(ra_b, dec_b);
     let n_a = ra_a.len().min(dec_a.len());
     let mut pairs = Vec::new();
@@ -65,14 +85,51 @@ pub fn crossmatch(
                     pairs.push(Pair { a: i as u64, b: j, sep_deg });
                 }
             }
-            MatchMode::All => {
+            MatchMode::All | MatchMode::BestSymmetric => {
                 for (j, sep_deg) in index.within(ra, dec, radius_deg) {
                     pairs.push(Pair { a: i as u64, b: j, sep_deg });
                 }
             }
+            MatchMode::Best2 => unreachable!(),
         }
     }
+    if mode == MatchMode::BestSymmetric {
+        pairs = greedy_one_to_one(pairs);
+    }
+    sort_pairs(&mut pairs);
     MatchResult { pairs, skipped_a, skipped_b: index.skipped }
+}
+
+fn sort_pairs(pairs: &mut [Pair]) {
+    pairs.sort_by(|x, y| {
+        x.a.cmp(&y.a)
+            .then(x.sep_deg.total_cmp(&y.sep_deg))
+            .then(x.b.cmp(&y.b))
+    });
+}
+
+/// TOPCAT "Best match, symmetric": accept candidate pairs closest-first,
+/// skipping any whose A or B row is already taken.
+fn greedy_one_to_one(mut cands: Vec<Pair>) -> Vec<Pair> {
+    cands.sort_by(|x, y| {
+        x.sep_deg
+            .total_cmp(&y.sep_deg)
+            .then(x.a.cmp(&y.a))
+            .then(x.b.cmp(&y.b))
+    });
+    let mut used_a = std::collections::HashSet::new();
+    let mut used_b = std::collections::HashSet::new();
+    cands
+        .into_iter()
+        .filter(|p| {
+            if used_a.contains(&p.a) || used_b.contains(&p.b) {
+                return false;
+            }
+            used_a.insert(p.a);
+            used_b.insert(p.b);
+            true
+        })
+        .collect()
 }
 
 /// A k-d tree over one catalog's positions, reusable across queries (the

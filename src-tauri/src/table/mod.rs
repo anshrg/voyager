@@ -12,6 +12,8 @@
 //!   table + expected column/cell/sort JSON, `tests/table_fixtures.rs` checks.
 
 pub mod cache;
+pub mod csv;
+pub mod edit;
 pub mod join;
 pub mod write;
 
@@ -83,6 +85,8 @@ enum Layout {
         repeat: usize,
         scale: f64,
         zero: f64,
+        /// `TNULLn`: the raw integer value that means "undefined".
+        tnull: Option<i64>,
     },
     /// ASCII TABLE field: fixed-width text slice parsed as `fmt`.
     Ascii {
@@ -143,8 +147,23 @@ pub struct Column {
     pub repeat: usize,
     /// Scalar numeric / logical / string columns can drive a sort.
     pub sortable: bool,
+    /// Cells can be typed into / pasted over (scalars and strings; not
+    /// vectors or generated index columns).
+    pub editable: bool,
     #[serde(skip)]
     layout: Layout,
+}
+
+impl Column {
+    /// An unscaled float32 (`E`) column: its values are exactly f32, so text
+    /// output should use the shortest f32 representation (`0.3`, not
+    /// `0.30000001192092896`) — still round-trips bit-exactly as float32.
+    pub fn single_precision(&self) -> bool {
+        matches!(
+            self.layout,
+            Layout::Binary { elem: Elem::F32, scale, zero, .. } if scale == 1.0 && zero == 0.0
+        )
+    }
 }
 
 /// A parsed table bound to its file, ready for cell/page/view reads.
@@ -202,6 +221,7 @@ impl<'f> Table<'f> {
                 .filter(|s| !s.is_empty());
             let scale = header.get_f64(&format!("TSCAL{j}")).unwrap_or(1.0);
             let zero = header.get_f64(&format!("TZERO{j}")).unwrap_or(0.0);
+            let tnull = header.get_i64(&format!("TNULL{j}"));
 
             let (kind, repeat, sortable, layout) = if ascii {
                 let start = header
@@ -247,7 +267,7 @@ impl<'f> Table<'f> {
                     kind,
                     repeat,
                     sortable,
-                    Layout::Binary { offset, elem, repeat, scale, zero },
+                    Layout::Binary { offset, elem, repeat, scale, zero, tnull },
                 )
             };
 
@@ -259,6 +279,7 @@ impl<'f> Table<'f> {
                 kind,
                 repeat,
                 sortable,
+                editable: kind != ColKind::Other,
                 layout,
             });
         }
@@ -294,8 +315,8 @@ impl<'f> Table<'f> {
             return Cell::Null;
         };
         match &column.layout {
-            Layout::Binary { offset, elem, repeat, scale, zero } => {
-                read_binary(bytes, *offset, *elem, *repeat, *scale, *zero)
+            Layout::Binary { offset, elem, repeat, scale, zero, tnull } => {
+                read_binary(bytes, *offset, *elem, *repeat, *scale, *zero, *tnull)
             }
             Layout::Ascii { start, width, fmt, scale, zero } => {
                 read_ascii(bytes, *start, *width, *fmt, *scale, *zero)
@@ -389,20 +410,15 @@ pub trait RowSource {
         cols.iter().map(|&c| self.column_f64(c)).collect()
     }
 
-    /// Build a row-index view for the given sort/filter, reading cells
-    /// straight from the source. Thin wrapper over `build_view_from` (the
-    /// cached-column path) so the astropy fixtures gate both identically.
-    fn build_view(&self, sort: Option<SortSpec>, filter: Option<FilterSpec>) -> Option<Vec<u64>> {
+    /// Build a row-index view for the given sort and filters (ANDed),
+    /// reading cells straight from the source. Thin wrapper over
+    /// `build_view_from` (the cached-column path) so the astropy fixtures
+    /// gate both identically.
+    fn build_view(&self, sort: Option<SortSpec>, filters: &[FilterSpec]) -> Option<Vec<u64>> {
         let sort_cells = sort.map(|s| self.extract_column(s.col));
-        let filter_cells = filter.as_ref().map(|f| self.extract_column(f.col));
-        build_view_from(
-            sort,
-            filter,
-            self.columns(),
-            sort_cells.as_deref(),
-            filter_cells.as_deref(),
-            self.nrows(),
-        )
+        let filter_cells: Vec<Vec<Cell>> = filters.iter().map(|f| self.extract_column(f.col)).collect();
+        let refs: Vec<&[Cell]> = filter_cells.iter().map(|v| v.as_slice()).collect();
+        build_view_from(sort, filters, self.columns(), sort_cells.as_deref(), &refs, None, self.nrows())
     }
 }
 
@@ -512,32 +528,72 @@ impl<'f> RowSource for Table<'f> {
     }
 }
 
-/// Build a row-index view from already-materialized sort/filter columns
-/// (`sort_cells`/`filter_cells` must be full native-order columns when the
-/// corresponding spec is present). Returns `None` for the identity view
-/// (no sort, no filter) so huge tables pay nothing.
+/// Build a row-index view from already-materialized sort/filter columns.
+/// `sort_cells` must be the full native-order sort column when `sort` is
+/// present, and `filter_cells[i]` the full column for `filters[i]`. A row
+/// survives only if it passes **every** filter (TOPCAT-style per-column
+/// filters are ANDed). Returns `None` for the identity view (no sort, no
+/// filter) so huge tables pay nothing.
+///
+/// `cone` (from `cone_distances`) is one more filter: rows with a NaN
+/// distance are dropped. With a cone and no column sort, rows come out
+/// nearest first (ties by row index).
 pub fn build_view_from(
     sort: Option<SortSpec>,
-    filter: Option<FilterSpec>,
+    filters: &[FilterSpec],
     columns: &[Column],
     sort_cells: Option<&[Cell]>,
-    filter_cells: Option<&[Cell]>,
+    filter_cells: &[&[Cell]],
+    cone: Option<&[f64]>,
     nrows: u64,
 ) -> Option<Vec<u64>> {
-    if sort.is_none() && filter.is_none() {
-        return None;
+    build_view_over(sort, filters, columns, sort_cells, filter_cells, cone, nrows, None, false)
+}
+
+/// `build_view_from` over a starting row list `base` (in order — session
+/// edits: deleted rows removed, rows dragged into a custom order), `None` =
+/// every row in file order. Ties in a sort keep `base` order. With
+/// `keep_order` (a custom order), a cone filter doesn't reorder nearest
+/// first. Returns `None` only when the result is plain `0..nrows`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_view_over(
+    sort: Option<SortSpec>,
+    filters: &[FilterSpec],
+    columns: &[Column],
+    sort_cells: Option<&[Cell]>,
+    filter_cells: &[&[Cell]],
+    cone: Option<&[f64]>,
+    nrows: u64,
+    base: Option<&[u64]>,
+    keep_order: bool,
+) -> Option<Vec<u64>> {
+    if sort.is_none() && filters.is_empty() && cone.is_none() {
+        return base.map(<[u64]>::to_vec);
     }
+    assert_eq!(filters.len(), filter_cells.len(), "one cell column per filter");
     let null = Cell::Null;
     // Start from the filtered set (or all rows).
-    let mut idx: Vec<u64> = match (&filter, filter_cells) {
-        (Some(f), Some(cells)) => {
-            let pred = Predicate::parse(f, columns.get(f.col).map(|c| c.kind));
-            (0..nrows)
-                .filter(|&r| pred.matches(cells.get(r as usize).unwrap_or(&null)))
-                .collect()
-        }
-        _ => (0..nrows).collect(),
+    let preds: Vec<(Predicate, &[Cell])> = filters
+        .iter()
+        .zip(filter_cells)
+        .map(|(f, cells)| (Predicate::parse(f, columns.get(f.col).map(|c| c.kind)), *cells))
+        .collect();
+    let in_cone = |r: u64| cone.is_none_or(|d| d.get(r as usize).is_some_and(|x| !x.is_nan()));
+    let keep = |&r: &u64| {
+        in_cone(r)
+            && preds
+                .iter()
+                .all(|(p, cells)| p.matches(cells.get(r as usize).unwrap_or(&null)))
     };
+    let mut idx: Vec<u64> = match base {
+        Some(b) => b.iter().copied().filter(keep).collect(),
+        None => (0..nrows).filter(keep).collect(),
+    };
+    // Sorts below are stable, so ties keep the starting (base) order — for
+    // file order that's "ties by row index", as before.
+    if let (None, Some(d), false) = (sort, cone, keep_order) {
+        idx.sort_by(|&a, &b| d[a as usize].total_cmp(&d[b as usize]));
+    }
 
     if let (Some(s), Some(cells)) = (sort, sort_cells) {
         let cell_at = |r: u64| cells.get(r as usize).unwrap_or(&null);
@@ -548,7 +604,7 @@ pub fn build_view_from(
         if numeric {
             let mut keyed: Vec<(f64, u64)> =
                 idx.iter().map(|&r| (cell_at(r).as_f64(), r)).collect();
-            keyed.sort_by(|a, b| cmp_f64_nan_last(a.0, b.0).then(a.1.cmp(&b.1)));
+            keyed.sort_by(|a, b| cmp_f64_nan_last(a.0, b.0));
             if s.desc {
                 keyed.reverse();
             }
@@ -556,7 +612,7 @@ pub fn build_view_from(
         } else {
             let mut keyed: Vec<(String, u64)> =
                 idx.iter().map(|&r| (cell_at(r).as_display(), r)).collect();
-            keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
             if s.desc {
                 keyed.reverse();
             }
@@ -565,6 +621,65 @@ pub fn build_view_from(
     }
 
     Some(idx)
+}
+
+/// Region shape for a coordinate filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConeShape {
+    /// Angular separation ≤ radius.
+    Circle,
+    /// |offset lon| ≤ radius and |offset lat| ≤ radius in a frame centred on
+    /// the point, north up (astropy `spherical_offsets_to`): a square of
+    /// side 2·radius on the sky.
+    Box,
+}
+
+/// A sky-region filter around (`ra_deg`, `dec_deg`).
+#[derive(Debug, Clone, Copy)]
+pub struct ConeSpec {
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    pub radius_deg: f64,
+    pub shape: ConeShape,
+}
+
+/// Per-row angular separation (deg) from the cone centre for rows inside
+/// the region; NaN for rows outside it or with invalid coordinates.
+pub fn cone_distances(spec: &ConeSpec, ra: &[Cell], dec: &[Cell]) -> Vec<f64> {
+    let d2r = std::f64::consts::PI / 180.0;
+    let unit = |ra: f64, dec: f64| {
+        let (sr, cr) = (ra * d2r).sin_cos();
+        let (sd, cd) = (dec * d2r).sin_cos();
+        [cd * cr, cd * sr, sd]
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    // Offset frame: x toward the centre, y east, z north.
+    let x = unit(spec.ra_deg, spec.dec_deg);
+    let (sr, cr) = (spec.ra_deg * d2r).sin_cos();
+    let y = [-sr, cr, 0.0];
+    let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+    ra.iter()
+        .zip(dec)
+        .map(|(r, d)| {
+            let (r, d) = (r.as_f64(), d.as_f64());
+            if !r.is_finite() || !d.is_finite() {
+                return f64::NAN;
+            }
+            let p = unit(r, d);
+            let (px, py, pz) = (dot(p, x), dot(p, y), dot(p, z));
+            // atan2 form: accurate at tiny and large separations alike.
+            let sep = (py.hypot(pz)).atan2(px) / d2r;
+            let inside = match spec.shape {
+                ConeShape::Circle => sep <= spec.radius_deg,
+                ConeShape::Box => {
+                    let lon = py.atan2(px) / d2r;
+                    let lat = pz.clamp(-1.0, 1.0).asin() / d2r;
+                    lon.abs() <= spec.radius_deg && lat.abs() <= spec.radius_deg
+                }
+            };
+            if inside { sep } else { f64::NAN }
+        })
+        .collect()
 }
 
 /// Sort comparator putting NaN last regardless of direction (reversal of the
@@ -640,7 +755,15 @@ impl Predicate {
 
 // ---- element readers ------------------------------------------------------
 
-fn read_binary(bytes: &[u8], offset: usize, elem: Elem, repeat: usize, scale: f64, zero: f64) -> Cell {
+fn read_binary(
+    bytes: &[u8],
+    offset: usize,
+    elem: Elem,
+    repeat: usize,
+    scale: f64,
+    zero: f64,
+    tnull: Option<i64>,
+) -> Cell {
     if elem == Elem::Char {
         let end = (offset + repeat).min(bytes.len());
         let slice = bytes.get(offset..end).unwrap_or(&[]);
@@ -656,6 +779,8 @@ fn read_binary(bytes: &[u8], offset: usize, elem: Elem, repeat: usize, scale: f6
         return Cell::Str("<binary>".to_string());
     }
     let sz = elem.bytes();
+    // Integers equal to TNULL (compared raw, before scaling) are undefined.
+    let int = |raw: i64| if tnull == Some(raw) { Cell::Null } else { scaled_int(raw, scale, zero) };
     let read_one = |i: usize| -> Option<Cell> {
         let s = offset + i * sz;
         let b = bytes.get(s..s + sz)?;
@@ -665,14 +790,10 @@ fn read_binary(bytes: &[u8], offset: usize, elem: Elem, repeat: usize, scale: f6
                 b'F' | b'f' => Cell::Bool(false),
                 _ => Cell::Null,
             },
-            Elem::U8 => scaled_int(b[0] as i64, scale, zero),
-            Elem::I16 => scaled_int(i16::from_be_bytes([b[0], b[1]]) as i64, scale, zero),
-            Elem::I32 => scaled_int(i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as i64, scale, zero),
-            Elem::I64 => scaled_int(
-                i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-                scale,
-                zero,
-            ),
+            Elem::U8 => int(b[0] as i64),
+            Elem::I16 => int(i16::from_be_bytes([b[0], b[1]]) as i64),
+            Elem::I32 => int(i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as i64),
+            Elem::I64 => int(i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])),
             Elem::F32 => scaled_float(f32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f64, scale, zero),
             Elem::F64 => scaled_float(
                 f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
