@@ -5,9 +5,11 @@
 > history lives in `git log`. New feature ideas go to `BACKLOG.md`, durable
 > decisions with rationale to `CLAUDE.md`.
 
-## M4 table polish (#2) + M5 match modes (#10) — branch `issue-2-m4-polish` (PR #27), round 4 awaiting user verification
+## M4 table polish (#2) + M5 match modes (#10) — branch `issue-2-m4-polish` (PR #27), round 4 user-verified 2026-12-06, merged
 
 Round 3 results (user, 2026-12-05): all 9 checks passed. Requested fixes: the gutter's FILTER label was clipped; ⌘⌫ on a single cell deleted its row; a flicker after moving rows; the ″ after the search radius sat too far from the number. New asks: ⌘V paste and double-click cell editing.
+
+Round 4 results (user, 2026-12-06): all checks passed; pasting from an external spreadsheet wasn't tried. Deferred follow-ups are in BACKLOG ("Table session edits follow-ups").
 
 **Round 4: cell values + fixes**:
 - `EditState.values` holds typed/pasted values per column → native row. A value is never Null (blank text = clear), and setting a value and clearing a cell replace each other.

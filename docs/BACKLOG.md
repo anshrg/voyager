@@ -129,14 +129,21 @@ anything. Promote items into a milestone deliberately, not casually.
 
 - **Table export gaps** (writer landed 2026-07-13): ASCII-table sources
   (error cleanly today — re-encode as BINTABLE or copy as TABLE), TNULL/
-  TDISP card carry-over (the reader doesn't parse them either), CSV/VOTable
-  formats, and a header-provenance card (e.g. HISTORY "exported by Voyager,
+  TDISP card carry-over (TNULL is now read and written; TDISP isn't
+  parsed), VOTable format (CSV done), and a header-provenance card (e.g. HISTORY "exported by Voyager,
   view spec …").
 
 - ~~Match output modes beyond "Best"~~ **done (#10)**: best1/best2/symmetric/
   all × all six join types. Remaining: one-sided joins could drop the empty
   side's columns from the FITS export too (today they're only hidden in the
   view); crossmatching a derived table (export first).
+- **Table session edits follow-ups (#2 round 3–4)**: redo (⇧⌘Z); keeping
+  edits across app restarts (sidecar file); a crossmatch result showing its
+  parents' cleared/typed cells (today the parents' deleted rows and cleared
+  positions are respected, but other edited cells show their file values in
+  the result); type-to-edit (start typing on a selected cell, Sheets-style —
+  skipped because b/g/[/] are app shortcuts); paste that adds rows past the
+  end of the table.
 - **Persistent sidecar column cache**: extracted sort/coord columns (~8 MB
   each) written to a cache dir keyed by (path, mtime, size) so re-opening a
   multi-GB catalog across sessions skips the cold full-file scan.
