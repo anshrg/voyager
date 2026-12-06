@@ -5,7 +5,24 @@
 > history lives in `git log`. New feature ideas go to `BACKLOG.md`, durable
 > decisions with rationale to `CLAUDE.md`.
 
-## M4 table polish (#2) + M5 match modes (#10) — branch `issue-2-m4-polish` (PR #27), round 3 awaiting user verification
+## M4 table polish (#2) + M5 match modes (#10) — branch `issue-2-m4-polish` (PR #27), round 4 awaiting user verification
+
+Round 3 results (user, 2026-12-05): all 9 checks passed. Requested fixes: the gutter's FILTER label was clipped; ⌘⌫ on a single cell deleted its row; a flicker after moving rows; the ″ after the search radius sat too far from the number. New asks: ⌘V paste and double-click cell editing.
+
+**Round 4: cell values + fixes**:
+- `EditState.values` holds typed/pasted values per column → native row. A value is never Null (blank text = clear), and setting a value and clearing a cell replace each other.
+- `edit::parse_cell` parses text per column kind and makes it canonical via `canonical_cell`: encode into the FITS field with `write::encode_field`, then read it back. So float32 columns hold float32 values, scaled ints snap to their step, and out-of-range / TNULL / over-long / non-ASCII values are refused. What's shown is exactly what's exported.
+- `export_rows` encodes values; `Edited`, `patch` and `edited_columns` (`touched`) overlay them.
+- `Column.editable` (serialized): false for vectors and generated INDEX columns.
+- New op `setCells {row, cols, values[][]}`: rows past the end of the view are dropped and reported (`dropped`), and index columns are skipped.
+- New command `clipboard_text`: pbpaste (wl-paste / xclip on Linux) with a UTF-8 LANG. This avoids WebKit's paste-permission bubble.
+- Frontend:
+  - ⌘V pastes TSV at the selection's top-left. One value over a block fills the block, a header line of column names is skipped, and the pasted block is selected afterwards.
+  - Double-click (detected via mousedown `detail === 2`, because the first press re-renders the rows), Enter or F2 opens a floating editor. Enter commits and moves down, Tab moves right, Esc cancels, blur/scroll commits; a rejected value reopens the editor.
+  - ⌘⌫ deletes only whole rows/columns; on a cell selection it clears.
+  - `rebuildView(keepPlace)` keeps the old rows on screen and prefetches the visible chunks before swapping them in (`holdFetch`), which fixes the flicker.
+  - The gutter width fits its measured UNIT/FILTER labels.
+- Gates: the `edit.rs` unit tests cover parse/canonical and set-vs-clear; `tests/table_edit.rs` round-trips typed int/float32/string values through FITS. astropy read the typed values back correctly (checked by hand). Rust total: 118.
 
 Round 2 results (user, 2026-12-05): everything passed except Esc → previous sort (focus was on the Filter button, so the table never saw the key; Esc is now also routed app-wide via `TableView.escape()`). The user dropped the `row` gutter column; `#` is now 0-based.
 

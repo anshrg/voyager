@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 use voyager_lib::fits::FitsFile;
-use voyager_lib::table::edit::{Edited, EditState};
+use voyager_lib::table::edit::{parse_cell, Edited, EditState};
 use voyager_lib::table::write::export_rows;
 use voyager_lib::table::{build_view_over, Cell, RowSource, SortSpec, Table};
 
@@ -27,6 +27,10 @@ fn edited_state(t: &Table) -> EditState {
     e.delete_rows(n, &[1, 2, 50]);
     // Clear ID (int), FLUX (float32) and NAME (string) on a few rows.
     e.clear_cells(n, &[0, 3, 7], &[0, 3, 4]);
+    // Typed values (int, float32, float64, string), one replacing a clear.
+    let typed = [(5u64, 0usize, "777"), (6, 3, "0.1"), (8, 1, "12.5"), (9, 4, "edited"), (3, 0, "-5")];
+    let cells = typed.iter().map(|&(r, c, s)| (r, c, parse_cell(&t.columns[c], s).unwrap())).collect();
+    e.set_cells(n, cells);
     // Move rows 10..12 to the top of the (file-order) view.
     let view = e.order(n).unwrap();
     e.move_rows(n, &view, &[10, 11, 12], 0);
@@ -47,11 +51,15 @@ fn edited_view_reads_and_orders() {
     let ed = Edited::new(&t, &e);
     assert_eq!(ed.columns().len(), t.columns.len() + 1);
     assert_eq!(ed.columns().last().unwrap().name, "INDEX");
-    assert_eq!(ed.cell(0, 3), Cell::Null, "cleared int");
+    assert_eq!(ed.cell(0, 0), Cell::Null, "cleared int");
     assert_eq!(ed.cell(3, 7), Cell::Null, "cleared float");
     assert_eq!(ed.cell(4, 0), Cell::Null, "cleared string");
     assert_eq!(ed.cell(1, 3), t.cell(1, 3), "untouched column");
     assert_eq!(ed.cell(5, 42), Cell::Int(42), "index column = native row");
+    assert_eq!(ed.cell(0, 5), Cell::Int(777), "typed int");
+    assert_eq!(ed.cell(3, 6), Cell::Float(0.1f32 as f64), "typed float32 (canonical)");
+    assert_eq!(ed.cell(4, 9), Cell::Str("edited".into()), "typed string");
+    assert_eq!(ed.cell(0, 3), Cell::Int(-5), "typed over a cleared cell");
     // The streamed extraction applies the same overlay.
     let cols = ed.extract_columns(&[0, 5]);
     for r in 0..t.nrows {

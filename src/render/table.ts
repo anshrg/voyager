@@ -23,6 +23,7 @@
 // Column layout + sort + filters are remembered per table for the session.
 
 import {
+  clipboardText,
   tableColumns,
   tableEdit,
   tableRows,
@@ -33,6 +34,7 @@ import {
   type TableColumn,
   type TableCone,
   type TableEditOp,
+  type TableEditResult,
   type TableFilter,
   type TableSort,
 } from "../api";
@@ -45,6 +47,7 @@ const DRAG_THRESHOLD = 4; // px before a header press becomes a reorder drag
 const MAX_COPY_ROWS = 100_000;
 const FLASH_MS = 700;
 const MAX_UNDO = 100;
+const MAX_PASTE_CELLS = 1_000_000;
 
 /** A coordinate filter plus how to describe it in the table bar. */
 export interface ConeFilter extends TableCone {
@@ -128,7 +131,11 @@ export class TableView {
   private flashUntil = 0;
 
   private chunks = new Map<number, Chunk>();
+  /** An edit's view rebuild is in flight (see `rebuildView`). */
+  private holdFetch = false;
   private pending = new Set<number>();
+  /** An in-place cell editor (double-click / Enter / F2), while open. */
+  private editing: { input: HTMLInputElement; row: number; slot: number; col: number; original: string } | null = null;
   /** Bumped whenever the view changes; stale fetches are discarded. */
   private generation = 0;
   private scrollQueued = false;
@@ -226,7 +233,11 @@ export class TableView {
     document.addEventListener("pointerdown", (e) => {
       if (!this.ctxMenu.contains(e.target as Node)) this.hideContextMenu();
     });
-    this.scroll.addEventListener("scroll", () => this.hideContextMenu());
+    this.scroll.addEventListener("scroll", () => {
+      this.hideContextMenu();
+      // The editor floats over its cell; scrolling commits it.
+      if (this.editing) void this.finishEdit(true, 0, 0);
+    });
     window.addEventListener("blur", () => this.hideContextMenu());
 
     this.root.append(bar, this.scroll);
@@ -373,7 +384,10 @@ export class TableView {
   private async rebuildView(keepPlace = false): Promise<void> {
     this.generation++;
     const gen = this.generation;
-    this.chunks.clear();
+    // After an edit the old rows stay on screen until the new ones are in
+    // (no blank-row flash); otherwise start clean.
+    if (!keepPlace) this.chunks.clear();
+    this.holdFetch = keepPlace;
     this.pending.clear();
     // View order changed → old positions are meaningless.
     this.sel = { kind: "none" };
@@ -402,16 +416,54 @@ export class TableView {
           : null,
       );
     } catch (err) {
+      this.holdFetch = false;
       this.status.textContent = `table error: ${String(err)}`;
       return;
     }
     if (gen !== this.generation) return;
+    if (keepPlace) {
+      const fresh = await this.prefetchVisible(nrows);
+      if (gen !== this.generation) return;
+      this.chunks.clear();
+      for (const [ci, chunk] of fresh) this.chunks.set(ci, chunk);
+      this.holdFetch = false;
+    }
     this.nrows = nrows;
     this.sizeGutter();
     this.sizer.style.height = `${nrows * ROW_H}px`;
     this.updateStatus();
     if (!keepPlace) this.scroll.scrollTop = 0;
     this.render();
+  }
+
+  /** The chunks covering the viewport for a view of `nrows` rows, fetched
+   *  together (an edit's rebuild swaps them in all at once). */
+  private async prefetchVisible(nrows: number): Promise<Map<number, Chunk>> {
+    const out = new Map<number, Chunk>();
+    if (nrows === 0) return out;
+    const [first, last] = this.windowRows(nrows);
+    const ids: number[] = [];
+    for (let ci = Math.floor(first / CHUNK); ci <= Math.floor(last / CHUNK); ci++) ids.push(ci);
+    await Promise.all(
+      ids.map(async (ci) => {
+        try {
+          const page = await tableRows(this.path, this.hdu, ci * CHUNK, CHUNK);
+          out.set(ci, { rows: page.rows, index: page.index });
+        } catch {
+          // Left to the normal on-demand fetch.
+        }
+      }),
+    );
+    return out;
+  }
+
+  /** First/last view rows to render (viewport plus overscan). */
+  private windowRows(nrows: number): [number, number] {
+    const top = this.scroll.scrollTop;
+    const viewH = this.scroll.clientHeight;
+    const first = Math.min(Math.max(0, Math.floor(top / ROW_H) - OVERSCAN), Math.max(0, nrows - 1));
+    const last = Math.min(nrows - 1, Math.ceil((top + viewH) / ROW_H) + OVERSCAN);
+    return [first, last];
   }
 
   private updateConeChip(): void {
@@ -507,10 +559,10 @@ export class TableView {
     return this.gutterW;
   }
 
-  /** Fit the gutter to the widest row number. */
+  /** Fit the gutter to the widest row number and its header labels. */
   private sizeGutter(): void {
     const digits = String(Math.max(0, this.nrows - 1)).length;
-    const w = Math.max(34, digits * 7.5 + 14);
+    const w = Math.max(this.gutterLabelWidth(), digits * 7.5 + 14);
     if (w !== this.gutterW) {
       this.gutterW = w;
       this.buildHeader();
@@ -534,6 +586,20 @@ export class TableView {
   }
 
   /** The two gutter cells for a header row: a label spanning both. */
+  private labelW = 0;
+
+  /** Width the header gutter labels ("unit", "filter") need: measured in
+   *  the .tg-head font (10px caps, 0.06em tracking) plus its padding. */
+  private gutterLabelWidth(): number {
+    if (this.labelW > 0) return this.labelW;
+    const ctx = document.createElement("canvas").getContext("2d");
+    if (!ctx) return 52;
+    ctx.font = `10px ${getComputedStyle(document.body).fontFamily}`;
+    const text = Math.max(...["UNIT", "FILTER"].map((t) => ctx.measureText(t).width + t.length * 0.6));
+    this.labelW = Math.ceil(text) + 6 + 8 + 2; // padding-left/right + slack
+    return this.labelW;
+  }
+
   private headerGutter(label: string, title: string, onClick: (() => void) | null): HTMLElement {
     const g = document.createElement("div");
     g.className = "tg tg-head";
@@ -882,13 +948,14 @@ export class TableView {
       this.body.replaceChildren();
       return;
     }
-    const top = this.scroll.scrollTop;
-    const viewH = this.scroll.clientHeight;
-    const first = Math.max(0, Math.floor(top / ROW_H) - OVERSCAN);
-    const last = Math.min(this.nrows - 1, Math.ceil((top + viewH) / ROW_H) + OVERSCAN);
+    const [first, last] = this.windowRows(this.nrows);
 
-    for (let ci = Math.floor(first / CHUNK); ci <= Math.floor(last / CHUNK); ci++) {
-      if (!this.chunks.has(ci) && !this.pending.has(ci)) void this.fetchChunk(ci);
+    // While an edit's rebuild is in flight the cached rows are the old
+    // view's: show them, but don't fetch against the half-built view.
+    if (!this.holdFetch) {
+      for (let ci = Math.floor(first / CHUNK); ci <= Math.floor(last / CHUNK); ci++) {
+        if (!this.chunks.has(ci) && !this.pending.has(ci)) void this.fetchChunk(ci);
+      }
     }
 
     const vis = this.visibleColumns();
@@ -946,6 +1013,7 @@ export class TableView {
   private rowEl(r: number, vis: number[], flash: boolean): HTMLElement {
     const row = document.createElement("div");
     row.className = "table-row";
+    row.dataset.r = String(r);
     row.style.transform = `translateY(${r * ROW_H}px)`;
     if (r % 2 === 1) row.classList.add("odd");
     if (flash) row.classList.add("flash");
@@ -1012,6 +1080,12 @@ export class TableView {
   private onCellDown(e: MouseEvent, r: number, slot: number): void {
     if (e.button !== 0) return;
     e.preventDefault(); // no text selection; keep focus for ⌘C
+    // Double-click edits. (Detected from the press's click count: the first
+    // press re-renders the rows, so a native dblclick may never fire.)
+    if (e.detail === 2 && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+      this.startEdit(r, slot);
+      return;
+    }
     this.scroll.focus({ preventScroll: true });
     if (e.shiftKey && this.cur) {
       this.sel = {
@@ -1098,17 +1172,23 @@ export class TableView {
     } else if (mod && key.toLowerCase() === "x") {
       handled();
       void this.cutCells();
+    } else if (mod && key.toLowerCase() === "v") {
+      handled();
+      void this.paste();
+    } else if ((key === "Enter" || key === "F2") && !mod && !e.shiftKey && this.cur) {
+      handled();
+      this.startEdit(this.cur.row, this.cur.slot);
     } else if (mod && key.toLowerCase() === "z") {
       handled();
       if (!e.shiftKey) void this.undo();
     } else if (key === "Delete" || key === "Backspace") {
       handled();
-      if (mod) {
-        if (this.sel.kind === "cols") this.deleteColumns(this.selColumns());
-        else void this.deleteRows();
-      } else {
-        void this.clearCells();
-      }
+      // ⌘⌫ removes whole rows/columns only when whole rows/columns are
+      // selected; on a cell selection it clears, like ⌫.
+      const s = this.sel.kind;
+      if (mod && s === "cols") this.deleteColumns(this.selColumns());
+      else if (mod && (s === "rows" || s === "all")) void this.deleteRows();
+      else void this.clearCells();
     } else if (mod && key.toLowerCase() === "a") {
       e.preventDefault();
       if (this.nrows > 0) {
@@ -1184,13 +1264,13 @@ export class TableView {
 
   /** Send one row/cell edit to the backend, rebuild the view in place, and
    *  record it for ⌘Z. False on failure (reported in the status bar). */
-  private async applyEdit(op: TableEditOp, done: (n: number) => string): Promise<boolean> {
+  private async applyEdit(op: TableEditOp, done: (n: number, res: TableEditResult) => string): Promise<boolean> {
     try {
       const res = await tableEdit(this.path, this.hdu, op);
       this.pushUndo({ kind: "backend" });
       if (res.columnsChanged) await this.reloadColumns(null);
       await this.rebuildView(true);
-      this.flash(`${done(res.count)} · ⌘Z undoes`);
+      this.flash(`${done(res.count, res)} · ⌘Z undoes`);
       return true;
     } catch (err) {
       this.flash(`edit failed: ${String(err)}`);
@@ -1217,6 +1297,176 @@ export class TableView {
   /** ⌘X: copy, then clear. */
   private async cutCells(): Promise<void> {
     if (await this.copySelection(false)) await this.clearCells();
+  }
+
+  /** ⌘V: paste clipboard text (tab-separated rows, e.g. copied here or
+   *  from a spreadsheet) with its top-left at the selection. One value
+   *  pasted over a block fills it. A leading line of column names (as ⌘C
+   *  on rows/columns copies) is skipped. */
+  private async paste(): Promise<void> {
+    const vis = this.visibleColumns();
+    const s = this.sel;
+    let r0: number;
+    let s0: number;
+    let block: { rows: number; slots: number } | null = null;
+    switch (s.kind) {
+      case "cells":
+        [r0, s0] = [s.r0, s.c0];
+        block = { rows: s.r1 - s.r0 + 1, slots: s.c1 - s.c0 + 1 };
+        break;
+      case "rows":
+        [r0, s0] = [s.ranges[0][0], 0];
+        break;
+      case "cols":
+        [r0, s0] = [0, s.c0];
+        break;
+      case "all":
+        [r0, s0] = [0, 0];
+        break;
+      default:
+        if (!this.cur) return this.flash("select a cell to paste into");
+        [r0, s0] = [this.cur.row, this.cur.slot];
+    }
+    if (this.nrows === 0) return this.flash("no rows to paste into");
+    let text: string;
+    try {
+      text = await clipboardText();
+    } catch (err) {
+      return this.flash(`paste failed: ${String(err)}`);
+    }
+    const lines = text.replace(/\r\n?/g, "\n").split("\n");
+    if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+    if (text === "") return this.flash("the clipboard is empty");
+    let grid = lines.map((l) => l.split("\t"));
+    const names = new Set(this.columns.map((c) => c.name));
+    if (grid.length > 1 && grid[0].every((f) => names.has(f))) grid = grid.slice(1);
+    if (grid.length === 1 && grid[0].length === 1 && block && block.rows * block.slots > 1) {
+      if (block.rows * block.slots > MAX_PASTE_CELLS) return this.flash("selection too large to fill");
+      const v = grid[0][0];
+      grid = Array.from({ length: block.rows }, () => Array<string>(block.slots).fill(v));
+    }
+    const width = Math.max(...grid.map((l) => l.length));
+    if (grid.length * width > MAX_PASTE_CELLS) {
+      return this.flash(`too much to paste (${(grid.length * width).toLocaleString()} cells)`);
+    }
+    const cols = vis.slice(s0, s0 + width);
+    const values = grid.map((l) => l.slice(0, cols.length));
+    const lostCols = width - cols.length;
+    const ok = await this.applyEdit({ kind: "setCells", row: r0, cols, values }, (n, res) => {
+      const extra: string[] = [];
+      if (res.dropped > 0) extra.push(`${res.dropped.toLocaleString()} row${res.dropped === 1 ? "" : "s"} past the end`);
+      if (lostCols > 0) extra.push(`${lostCols} column${lostCols === 1 ? "" : "s"} past the edge`);
+      return `pasted ${n.toLocaleString()} cell${n === 1 ? "" : "s"}${extra.length ? ` (${extra.join(", ")} left out)` : ""}`;
+    });
+    if (!ok || this.nrows === 0) return;
+    const r1 = Math.min(this.nrows - 1, r0 + values.length - 1);
+    const c1 = Math.min(vis.length - 1, s0 + cols.length - 1);
+    this.cur = { row: Math.min(r0, this.nrows - 1), slot: s0 };
+    this.sel = { kind: "cells", r0: this.cur.row, r1, c0: s0, c1 };
+    this.afterSelect(true);
+  }
+
+  /** Edit one cell in place (double-click, Enter, F2). `text` pre-fills the
+   *  editor (reopening after a rejected value); default is the cell's
+   *  full-precision value. Enter commits and moves down, Tab right, Esc
+   *  cancels; clicking away commits. */
+  private startEdit(r: number, slot: number, text?: string): void {
+    if (this.editing) return;
+    const vis = this.visibleColumns();
+    const ci = vis[slot];
+    const col = this.columns[ci];
+    if (col === undefined || r < 0 || r >= this.nrows) return;
+    if (!col.editable) {
+      return this.flash(
+        col.kind === "other"
+          ? `${col.name} holds vectors/binary data; it can't be edited`
+          : `${col.name} holds each row's file index; it can't be edited`,
+      );
+    }
+    const cells = this.rowCells(r);
+    if (!cells) return;
+    this.scrollRowIntoView(r);
+    this.cur = { row: r, slot };
+    this.sel = { kind: "cells", r0: r, r1: r, c0: slot, c1: slot };
+    this.afterSelect(text !== undefined);
+    const rowEl = this.body.querySelector<HTMLElement>(`.table-row[data-r="${r}"]`);
+    const cellEl = rowEl?.children[slot + 1] as HTMLElement | undefined;
+    if (!cellEl) return;
+    // Bring the cell clear of the sticky row-number gutter.
+    const sr = this.scroll.getBoundingClientRect();
+    const cr0 = cellEl.getBoundingClientRect();
+    const left = sr.left + this.gutterTotal();
+    if (cr0.left < left) this.scroll.scrollLeft -= left - cr0.left;
+    else if (cr0.right > sr.right) this.scroll.scrollLeft += Math.min(cr0.right - sr.right, cr0.left - left);
+    const cr = cellEl.getBoundingClientRect();
+
+    const original = copyValue(cells[ci]);
+    const input = document.createElement("input");
+    input.className = "table-cell-editor";
+    if (col.kind === "int" || col.kind === "float") input.classList.add("num");
+    input.spellcheck = false;
+    input.value = text ?? original;
+    input.style.left = `${cr.left}px`;
+    input.style.top = `${cr.top}px`;
+    input.style.minWidth = `${cr.width}px`;
+    input.style.height = `${cr.height}px`;
+    input.title = `${col.name}${col.unit ? ` [${col.unit}]` : ""} — Enter saves, Esc cancels; empty = blank`;
+    input.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter") {
+        e.preventDefault();
+        void this.finishEdit(true, e.shiftKey ? -1 : 1, 0);
+      } else if (e.key === "Tab") {
+        e.preventDefault();
+        void this.finishEdit(true, 0, e.shiftKey ? -1 : 1);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        void this.finishEdit(false, 0, 0);
+      }
+    });
+    input.addEventListener("blur", () => void this.finishEdit(true, 0, 0));
+    // Grow with the text so long values stay readable.
+    const fit = (): void => {
+      input.style.width = `${Math.max(cr.width, Math.min(480, input.value.length * 7.5 + 16))}px`;
+    };
+    input.addEventListener("input", fit);
+    fit();
+    this.editing = { input, row: r, slot, col: ci, original };
+    document.body.append(input);
+    input.focus();
+    input.select();
+  }
+
+  /** Close the cell editor, saving its value if `commit` and changed, then
+   *  move the active cell by (dr, dc). A rejected value reopens the editor. */
+  private async finishEdit(commit: boolean, dr: number, dc: number): Promise<void> {
+    const ed = this.editing;
+    if (!ed) return;
+    this.editing = null;
+    const text = ed.input.value;
+    ed.input.remove();
+    this.scroll.focus({ preventScroll: true });
+    if (commit && text !== ed.original) {
+      const name = this.columns[ed.col].name;
+      const ok = await this.applyEdit(
+        { kind: "setCells", row: ed.row, cols: [ed.col], values: [[text]] },
+        () => (text.trim() === "" ? `cleared ${name}` : `set ${name}`),
+      );
+      if (!ok) {
+        this.startEdit(ed.row, ed.slot, text);
+        return;
+      }
+    }
+    if (this.nrows === 0) return;
+    const nvis = this.visibleColumns().length;
+    const next = {
+      row: Math.max(0, Math.min(this.nrows - 1, ed.row + dr)),
+      slot: Math.max(0, Math.min(nvis - 1, ed.slot + dc)),
+    };
+    this.cur = next;
+    this.sel = { kind: "cells", r0: next.row, r1: next.row, c0: next.slot, c1: next.slot };
+    this.scrollRowIntoView(next.row);
+    this.afterSelect(true);
   }
 
   /** Delete the selected rows (a cell block deletes the rows it spans). */
@@ -1424,13 +1674,19 @@ export class TableView {
     const nr = countRanges(ranges);
     const rowsLabel = nr === 1 ? "row" : `${nr.toLocaleString()} rows`;
     const cols = this.sel.kind === "cells" ? this.selColumns() : [];
-    const items: Array<[string, string, () => void] | null> = [
+    const whole = this.sel.kind === "rows" || this.sel.kind === "all";
+    const items: Array<[string, string, () => void] | null> = [];
+    if (slot !== null && this.sel.kind === "cells" && this.sel.r0 === this.sel.r1 && this.sel.c0 === this.sel.c1) {
+      items.push(["Edit cell", "↩", () => this.startEdit(r, slot)], null);
+    }
+    items.push(
       ["Copy", "⌘C", () => void this.copySelection(false)],
       ["Cut", "⌘X", () => void this.cutCells()],
+      ["Paste", "⌘V", () => void this.paste()],
       ["Clear contents", "⌫", () => void this.clearCells()],
       null,
-      [`Delete ${rowsLabel}`, "⌘⌫", () => void this.deleteRows()],
-    ];
+      [`Delete ${rowsLabel}`, whole ? "⌘⌫" : "", () => void this.deleteRows()],
+    );
     if (cols.length > 0) {
       items.push([`Delete ${cols.length === 1 ? "column" : `${cols.length} columns`}`, "", () => this.deleteColumns(cols)]);
     }

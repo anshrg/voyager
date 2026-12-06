@@ -723,7 +723,7 @@ fn edited_columns<T: RowSource>(
         .map(|&c| {
             if c < n_src {
                 let cells = got.next().unwrap();
-                if edits.has_clears(c) {
+                if edits.touched(c) {
                     let mut v = (*cells).clone();
                     edits.patch(c, &mut v);
                     Arc::new(v)
@@ -1156,6 +1156,10 @@ enum EditReq {
     /// Move the rows at these view positions to just before view position
     /// `to` (`to` = row count → after the last row).
     MoveRows { ranges: Vec<[u64; 2]>, to: u64 },
+    /// Type/paste text into a block of cells: `values[i][j]` goes to view
+    /// row `row + i`, column `cols[j]`. Blank text clears the cell. Rows
+    /// past the end of the view are dropped (and reported).
+    SetCells { row: u64, cols: Vec<usize>, values: Vec<Vec<String>> },
     /// Append a generated index column (native row index).
     AddIndexColumn,
 }
@@ -1169,6 +1173,8 @@ struct EditResult {
     columns_changed: bool,
     /// Name of an added index column.
     name: Option<String>,
+    /// Pasted rows that fell past the end of the view (not applied).
+    dropped: u64,
 }
 
 /// Apply one session edit to a table (see `table::edit`). Positions are in
@@ -1203,7 +1209,7 @@ fn table_edit(path: String, hdu: usize, op: EditReq, state: State<'_, AppState>)
         }
         Ok(out)
     };
-    let mut result = EditResult { count: 0, columns_changed: false, name: None };
+    let mut result = EditResult { count: 0, columns_changed: false, name: None, dropped: 0 };
     match op {
         EditReq::DeleteRows { ranges } => {
             result.count = next.delete_rows(nrows, &natives(&ranges)?);
@@ -1221,6 +1227,38 @@ fn table_edit(path: String, hdu: usize, op: EditReq, state: State<'_, AppState>)
             let rows = natives(&ranges)?;
             next.clear_cells(nrows, &rows, &cols);
             result.count = rows.len() as u64 * cols.len() as u64;
+        }
+        EditReq::SetCells { row, cols, values } => {
+            let n_src = t.columns().len();
+            let n_all = n_src + next.index_cols.len();
+            if let Some(c) = cols.iter().find(|&&c| c >= n_all) {
+                return Err(format!("column {c} out of range"));
+            }
+            if cols.iter().all(|&c| c >= n_src) {
+                return Err("index columns hold each row's file index; they can't be edited".to_string());
+            }
+            let columns = t.columns();
+            let mut cells = Vec::new();
+            for (i, line) in values.iter().enumerate() {
+                let Some(&native) = shown.get(row as usize + i) else {
+                    result.dropped = (values.len() - i) as u64;
+                    break;
+                };
+                for (j, text) in line.iter().enumerate() {
+                    let Some(&c) = cols.get(j) else { break };
+                    if c >= n_src {
+                        continue; // index columns: skipped
+                    }
+                    let v = table::edit::parse_cell(&columns[c], text)
+                        .map_err(|e| format!("row {}: {e}", row as usize + i))?;
+                    cells.push((native, c, v));
+                }
+            }
+            if cells.is_empty() {
+                return Err("nothing to paste here".to_string());
+            }
+            result.count = cells.len() as u64;
+            next.set_cells(nrows, cells);
         }
         EditReq::MoveRows { ranges, to } => {
             if to as usize > shown.len() {
@@ -1267,6 +1305,29 @@ fn table_undo(path: String, hdu: usize, state: State<'_, AppState>) -> UndoResul
     drop(all);
     invalidate_view(&state, &path, hdu);
     UndoResult { undone: true, columns_changed }
+}
+
+/// The system clipboard as text, for pasting into a table. Read natively:
+/// WebKit's `navigator.clipboard.readText` pops a "Paste" confirmation
+/// bubble for content copied from other apps.
+#[tauri::command]
+async fn clipboard_text() -> Result<String, String> {
+    let attempts: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbpaste", &[])]
+    } else {
+        &[("wl-paste", &["--no-newline"]), ("xclip", &["-selection", "clipboard", "-o"])]
+    };
+    let mut last = String::from("no clipboard tool");
+    for (cmd, args) in attempts {
+        // UTF-8 locale: apps launched from Finder have no LANG, and pbpaste
+        // then transcodes non-ASCII text to MacRoman.
+        match std::process::Command::new(cmd).args(*args).env("LANG", "en_US.UTF-8").output() {
+            Ok(out) if out.status.success() => return Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+            Ok(out) => last = format!("{cmd}: {}", String::from_utf8_lossy(&out.stderr).trim()),
+            Err(e) => last = format!("{cmd}: {e}"),
+        }
+    }
+    Err(format!("can't read the clipboard ({last})"))
 }
 
 /// Forget the cached view of a table whose rows just changed.
@@ -1494,6 +1555,7 @@ pub fn run() {
             export_table_csv,
             table_edit,
             table_undo,
+            clipboard_text,
             parse_coord,
             close_fits,
             take_pending_opens,

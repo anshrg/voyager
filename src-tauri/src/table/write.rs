@@ -15,7 +15,7 @@
 //! source column had none).
 
 use super::edit::EditState;
-use super::{bin_field_bytes, Column, Elem, Layout, RowSource, Table};
+use super::{bin_field_bytes, Cell, Column, Elem, Layout, RowSource, Table};
 use std::io::Write;
 use std::path::Path;
 
@@ -201,6 +201,88 @@ pub fn null_fill(c: &Column) -> NullFill {
     NullFill { bytes, new_tnull }
 }
 
+/// Encode one value into column `c`'s BINTABLE field (the inverse of the
+/// reader, TSCAL/TZERO included). Refuses values the field can't hold:
+/// wrong type, out of range, non-integral for an integer column, the
+/// column's `TNULL` value, over-long or non-ASCII text, vectors.
+pub fn encode_field(c: &Column, v: &Cell) -> Result<Vec<u8>, String> {
+    let name = &c.name;
+    let Layout::Binary { elem, repeat, scale, zero, tnull, .. } = &c.layout else {
+        return Err(format!("{name}: ASCII-table columns can't be encoded"));
+    };
+    let (elem, repeat, scale, zero) = (*elem, *repeat, *scale, *zero);
+    if elem == Elem::Char {
+        let Cell::Str(s) = v else {
+            return Err(format!("{name} takes text"));
+        };
+        if !s.is_ascii() {
+            return Err(format!("{name}: FITS text must be plain ASCII"));
+        }
+        if s.len() > repeat {
+            return Err(format!("{name}: {s:?} is longer than the column's {repeat} characters"));
+        }
+        let mut b = s.as_bytes().to_vec();
+        b.resize(repeat, b' ');
+        return Ok(b);
+    }
+    if repeat != 1 || matches!(elem, Elem::Opaque(_)) {
+        return Err(format!("{name} holds vectors/binary data; it can't be edited"));
+    }
+    if elem == Elem::Logical {
+        return match v {
+            Cell::Bool(b) => Ok(vec![if *b { b'T' } else { b'F' }]),
+            _ => Err(format!("{name} takes T or F")),
+        };
+    }
+    let num = match v {
+        Cell::Int(i) => *i as f64,
+        Cell::Float(f) => *f,
+        _ => return Err(format!("{name} takes numbers")),
+    };
+    match elem {
+        Elem::F32 => {
+            let raw = ((num - zero) / scale) as f32;
+            if num.is_finite() && !raw.is_finite() {
+                return Err(format!("{name}: {num} is out of range for float32"));
+            }
+            Ok(raw.to_be_bytes().to_vec())
+        }
+        Elem::F64 => Ok(((num - zero) / scale).to_be_bytes().to_vec()),
+        _ => {
+            // Integers: exact i128 arithmetic for the plain/unsigned (TZERO)
+            // cases, float unscaling otherwise.
+            let raw: i128 = match v {
+                Cell::Int(i) if scale == 1.0 && zero.fract() == 0.0 => *i as i128 - zero as i128,
+                _ => {
+                    let r = (num - zero) / scale;
+                    if !r.is_finite() || (r - r.round()).abs() > 1e-9 * r.abs().max(1.0) {
+                        return Err(format!("{name}: {num} doesn't fit this integer column"));
+                    }
+                    r.round() as i128
+                }
+            };
+            let (lo, hi): (i128, i128) = match elem {
+                Elem::U8 => (0, 255),
+                Elem::I16 => (i16::MIN as i128, i16::MAX as i128),
+                Elem::I32 => (i32::MIN as i128, i32::MAX as i128),
+                _ => (i64::MIN as i128, i64::MAX as i128),
+            };
+            if raw < lo || raw > hi {
+                return Err(format!("{name}: {num} is out of range for this column"));
+            }
+            if tnull.is_some_and(|t| t as i128 == raw) {
+                return Err(format!("{name}: {num} is this column's \"undefined\" marker (TNULL)"));
+            }
+            Ok(match elem {
+                Elem::U8 => vec![raw as u8],
+                Elem::I16 => (raw as i16).to_be_bytes().to_vec(),
+                Elem::I32 => (raw as i32).to_be_bytes().to_vec(),
+                _ => (raw as i64).to_be_bytes().to_vec(),
+            })
+        }
+    }
+}
+
 /// One exportable column of a raw-row source.
 #[derive(Debug, Clone)]
 pub struct RawCol {
@@ -249,8 +331,9 @@ impl RawRows for Table<'_> {
 /// Export `src`'s rows — in `rows` order — as a new FITS file at
 /// `out_path`. `select` picks/reorders columns (`None` = all); indices past
 /// the source's columns are `edits`' generated index columns. Fields are
-/// copied verbatim, except cells cleared in `edits` (or a join's unmatched
-/// side), which get the column's null encoding. Returns the rows written.
+/// copied verbatim, except cells edited in `edits` — typed values are
+/// encoded, cleared cells (and a join's unmatched side) get the column's
+/// null encoding. Returns the rows written.
 pub fn export_rows<T: RawRows + ?Sized>(
     src: &T,
     rows: Option<&[u64]>,
@@ -267,7 +350,7 @@ pub fn export_rows<T: RawRows + ?Sized>(
     check_cols(select, n_all)?;
 
     enum Field<'c> {
-        Src { col: usize, rc: &'c RawCol, nullable: bool },
+        Src { col: usize, rc: &'c RawCol, nullable: bool, vals: Option<&'c std::collections::BTreeMap<u64, Cell>> },
         Index,
     }
     let mut cards = Vec::with_capacity(select.len());
@@ -284,7 +367,8 @@ pub fn export_rows<T: RawRows + ?Sized>(
             }
             cards.push(out);
             width += rc.span.1;
-            fields.push(Field::Src { col: c, rc, nullable });
+            let vals = edits.and_then(|e| e.values.get(&c));
+            fields.push(Field::Src { col: c, rc, nullable, vals });
         } else {
             let name = &edits.unwrap().index_cols[c - n_src];
             cards.push(OutColumn::int64(name));
@@ -299,7 +383,11 @@ pub fn export_rows<T: RawRows + ?Sized>(
         let mut out = Vec::with_capacity(width);
         for f in &fields {
             match f {
-                Field::Src { col, rc, nullable } => {
+                Field::Src { col, rc, nullable, vals } => {
+                    if let Some(v) = vals.and_then(|m| m.get(&r)) {
+                        out.extend_from_slice(&encode_field(&src.columns()[*col], v)?);
+                        continue;
+                    }
                     let null = *nullable
                         && (src.side_null(r, *col) || edits.is_some_and(|e| e.is_cleared(*col, r)));
                     if null {
@@ -464,6 +552,7 @@ mod tests {
             kind: ColKind::Int,
             repeat: 1,
             sortable: true,
+            editable: true,
             layout: Layout::Binary {
                 offset: 0,
                 elem: super::super::Elem::I16,

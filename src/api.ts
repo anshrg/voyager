@@ -325,6 +325,8 @@ export interface TableColumn {
   repeat: number;
   /** Scalar numeric/logical/string columns can drive a sort. */
   sortable: boolean;
+  /** Cells can be typed into / pasted over (not vectors or INDEX columns). */
+  editable: boolean;
 }
 
 /** One cell: a bare number/string/bool, or null for blank/NaN. */
@@ -411,17 +413,26 @@ export type TableEditOp =
   | { kind: "deleteRows"; ranges: ViewRanges }
   | { kind: "clearCells"; ranges: ViewRanges; cols: number[] }
   | { kind: "moveRows"; ranges: ViewRanges; to: number }
+  /** values[i][j] → view row `row + i`, column `cols[j]` ("" clears). */
+  | { kind: "setCells"; row: number; cols: number[]; values: string[][] }
   | { kind: "addIndexColumn" };
 
 export interface TableEditResult {
   count: number;
   columnsChanged: boolean;
   name: string | null;
+  /** setCells: pasted rows past the end of the view (not applied). */
+  dropped: number;
 }
 
 /** Apply a session edit; the cached view is invalidated (rebuild it). */
 export function tableEdit(path: string, hdu: number, op: TableEditOp): Promise<TableEditResult> {
   return invoke<TableEditResult>("table_edit", { path, hdu, op });
+}
+
+/** The system clipboard as text (read natively — no WebKit paste prompt). */
+export function clipboardText(): Promise<string> {
+  return invoke<string>("clipboard_text");
 }
 
 /** Undo the table's last session edit. */

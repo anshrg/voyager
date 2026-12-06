@@ -1,6 +1,7 @@
 //! Session edits on a table (spreadsheet-style, issue #2 round 3): deleted
-//! rows, a custom row order (rows dragged into place), cleared cells, and
-//! generated index columns. Pure logic (no Tauri types).
+//! rows, a custom row order (rows dragged into place), cleared cells, typed
+//! or pasted cell values, and generated index columns. Pure logic (no Tauri
+//! types).
 //!
 //! The source file is never modified: edits are an overlay that every read
 //! goes through — views (`order`), cells (`Edited`), and export
@@ -8,7 +9,8 @@
 //! most one u64 per row for a custom order, so clearing or deleting a whole
 //! million-row column costs ~128 KB, not a copy of the data.
 
-use super::{Cell, ColKind, Column, Elem, Layout, RowSource};
+use super::write::encode_field;
+use super::{read_binary, Cell, ColKind, Column, Elem, Layout, RowSource};
 use std::collections::BTreeMap;
 
 /// A fixed-size bitset over row indices.
@@ -34,6 +36,12 @@ impl Bits {
         }
     }
 
+    pub fn unset(&mut self, i: u64) {
+        if let Some(w) = self.words.get_mut((i / 64) as usize) {
+            *w &= !(1 << (i % 64));
+        }
+    }
+
     pub fn count(&self) -> u64 {
         self.words.iter().map(|w| w.count_ones() as u64).sum()
     }
@@ -50,6 +58,10 @@ pub struct EditState {
     pub base: Option<Vec<u64>>,
     /// Cleared (now undefined) cells, per column index.
     pub cleared: BTreeMap<usize, Bits>,
+    /// Typed-in or pasted values, per column → native row. Never `Null`
+    /// (a blank entry is a clear), and already canonical for the column
+    /// (see `canonical_cell`), so what's shown is exactly what's exported.
+    pub values: BTreeMap<usize, BTreeMap<u64, Cell>>,
     /// Names of generated index columns, appended after the source columns
     /// (column index = n_source + k). Each holds the native row index.
     pub index_cols: Vec<String>,
@@ -70,6 +82,16 @@ impl EditState {
 
     pub fn is_cleared(&self, col: usize, r: u64) -> bool {
         self.cleared.get(&col).is_some_and(|b| b.get(r))
+    }
+
+    /// A typed/pasted value for this cell, if any.
+    pub fn value(&self, col: usize, r: u64) -> Option<&Cell> {
+        self.values.get(&col)?.get(&r)
+    }
+
+    /// Does column `col` carry any cell edits (clears or values)?
+    pub fn touched(&self, col: usize) -> bool {
+        self.cleared.contains_key(&col) || self.values.contains_key(&col)
     }
 
     /// Is the row order user-defined (rows were dragged)? Then a coordinate
@@ -109,6 +131,36 @@ impl EditState {
             for &r in rows.iter().filter(|&&r| r < nrows) {
                 b.set(r);
             }
+            if let Some(v) = self.values.get_mut(&c) {
+                for r in rows {
+                    v.remove(r);
+                }
+                if v.is_empty() {
+                    self.values.remove(&c);
+                }
+            }
+        }
+    }
+
+    /// Set cells to values (`(native row, column, value)`; out-of-range rows
+    /// are ignored). `Null` clears the cell. Values must already be
+    /// canonical for their column (`canonical_cell`).
+    pub fn set_cells(&mut self, nrows: u64, cells: Vec<(u64, usize, Cell)>) {
+        for (r, c, v) in cells {
+            if r >= nrows {
+                continue;
+            }
+            if v == Cell::Null {
+                self.clear_cells(nrows, &[r], &[c]);
+                continue;
+            }
+            if let Some(b) = self.cleared.get_mut(&c) {
+                b.unset(r);
+                if b.count() == 0 {
+                    self.cleared.remove(&c);
+                }
+            }
+            self.values.entry(c).or_default().insert(r, v);
         }
     }
 
@@ -185,6 +237,7 @@ impl EditState {
                 kind: ColKind::Int,
                 repeat: 1,
                 sortable: true,
+                editable: false,
                 // Never consulted — `Edited::cell` answers these directly.
                 layout: Layout::Binary { offset: 0, elem: Elem::I64, repeat: 1, scale: 1.0, zero: 0.0, tnull: None },
             });
@@ -192,7 +245,8 @@ impl EditState {
         out
     }
 
-    /// Blank this edit set's cleared cells in a native-order column.
+    /// Apply this edit set's cleared cells and values to a native-order
+    /// column.
     pub fn patch(&self, col: usize, cells: &mut [Cell]) {
         if let Some(b) = self.cleared.get(&col) {
             for (r, c) in cells.iter_mut().enumerate() {
@@ -201,7 +255,61 @@ impl EditState {
                 }
             }
         }
+        if let Some(vals) = self.values.get(&col) {
+            for (&r, v) in vals {
+                if let Some(c) = cells.get_mut(r as usize) {
+                    *c = v.clone();
+                }
+            }
+        }
     }
+}
+
+/// Parse typed/pasted text as a value for column `c`: blank → `Null`;
+/// numbers for numeric columns (integers stay exact); T/F/true/false/1/0
+/// for logicals; text as-is (trimmed) for strings. Then made canonical.
+pub fn parse_cell(c: &Column, text: &str) -> Result<Cell, String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Ok(Cell::Null);
+    }
+    let name = &c.name;
+    let number = |t: &str| -> Result<Cell, String> {
+        if let Ok(i) = t.parse::<i64>() {
+            return Ok(Cell::Int(i));
+        }
+        match t.replace(['D', 'd'], "E").parse::<f64>() {
+            Ok(f) if f.is_nan() => Ok(Cell::Null),
+            Ok(f) => Ok(Cell::Float(f)),
+            Err(_) => Err(format!("{name}: {t:?} isn't a number")),
+        }
+    };
+    let v = match c.kind {
+        ColKind::Int | ColKind::Float => number(t)?,
+        ColKind::Logical => match t.to_ascii_lowercase().as_str() {
+            "t" | "true" | "1" | "y" | "yes" => Cell::Bool(true),
+            "f" | "false" | "0" | "n" | "no" => Cell::Bool(false),
+            _ => return Err(format!("{name}: {t:?} isn't T or F")),
+        },
+        ColKind::Str => Cell::Str(t.to_string()),
+        ColKind::Other => return Err(format!("{name} holds vectors/binary data; it can't be edited")),
+    };
+    canonical_cell(c, v)
+}
+
+/// The value as the column actually stores it: encoded into the column's
+/// FITS field and read back (so a float32 column holds the float32 value,
+/// scaled integers round to their step, out-of-range values are refused).
+/// ASCII-table columns keep the parsed value (they can't be exported yet).
+pub fn canonical_cell(c: &Column, v: Cell) -> Result<Cell, String> {
+    if v == Cell::Null {
+        return Ok(v);
+    }
+    let Layout::Binary { elem, repeat, scale, zero, tnull, .. } = &c.layout else {
+        return Ok(v);
+    };
+    let bytes = encode_field(c, &v)?;
+    Ok(read_binary(&bytes, 0, *elem, *repeat, *scale, *zero, *tnull))
 }
 
 /// A table seen through its edits: generated index columns appended and
@@ -240,6 +348,9 @@ impl<T: RowSource + ?Sized> RowSource for Edited<'_, T> {
         }
         if col >= self.n_src {
             return Cell::Int(row as i64);
+        }
+        if let Some(v) = self.edits.value(col, row) {
+            return v.clone();
         }
         if self.edits.is_cleared(col, row) {
             return Cell::Null;
@@ -349,6 +460,72 @@ mod tests {
         assert_eq!(e.base.as_deref().unwrap(), [0, 1, 2, 3]);
         e.move_rows(4, &view, &[1, 2], 3);
         assert_eq!(e.base.as_deref().unwrap(), [0, 1, 2, 3]);
+    }
+
+    fn col(kind: ColKind, tform: &str, elem: Elem, repeat: usize, scale: f64, zero: f64, tnull: Option<i64>) -> Column {
+        Column {
+            index: 0,
+            name: "C".to_string(),
+            unit: None,
+            tform: tform.to_string(),
+            kind,
+            repeat,
+            sortable: true,
+            editable: true,
+            layout: Layout::Binary { offset: 0, elem, repeat, scale, zero, tnull },
+        }
+    }
+
+    #[test]
+    fn parse_cell_is_typed_and_canonical() {
+        let j = col(ColKind::Int, "J", Elem::I32, 1, 1.0, 0.0, Some(-1));
+        assert_eq!(parse_cell(&j, " 42 ").unwrap(), Cell::Int(42));
+        assert_eq!(parse_cell(&j, "42.0").unwrap(), Cell::Int(42));
+        assert_eq!(parse_cell(&j, "").unwrap(), Cell::Null);
+        assert!(parse_cell(&j, "4.5").is_err(), "not an integer");
+        assert!(parse_cell(&j, "abc").is_err());
+        assert!(parse_cell(&j, "3000000000").is_err(), "out of range for J");
+        assert!(parse_cell(&j, "-1").is_err(), "the TNULL value");
+        let b = col(ColKind::Int, "B", Elem::U8, 1, 1.0, 0.0, None);
+        assert!(parse_cell(&b, "256").is_err() && parse_cell(&b, "-1").is_err());
+        // Unsigned 16-bit convention (TZERO 32768).
+        let u = col(ColKind::Int, "I", Elem::I16, 1, 1.0, 32768.0, None);
+        assert_eq!(parse_cell(&u, "65535").unwrap(), Cell::Int(65535));
+        assert!(parse_cell(&u, "-1").is_err());
+        let e = col(ColKind::Float, "E", Elem::F32, 1, 1.0, 0.0, None);
+        assert_eq!(parse_cell(&e, "0.1").unwrap(), Cell::Float(0.1f32 as f64), "stored as float32");
+        assert_eq!(parse_cell(&e, "1D3").unwrap(), Cell::Float(1000.0));
+        assert_eq!(parse_cell(&e, "nan").unwrap(), Cell::Null);
+        let d = col(ColKind::Float, "D", Elem::F64, 1, 1.0, 0.0, None);
+        assert_eq!(parse_cell(&d, "7").unwrap(), Cell::Float(7.0));
+        let l = col(ColKind::Logical, "L", Elem::Logical, 1, 1.0, 0.0, None);
+        assert_eq!(parse_cell(&l, "true").unwrap(), Cell::Bool(true));
+        assert_eq!(parse_cell(&l, "F").unwrap(), Cell::Bool(false));
+        assert!(parse_cell(&l, "maybe").is_err());
+        let a = col(ColKind::Str, "8A", Elem::Char, 8, 1.0, 0.0, None);
+        assert_eq!(parse_cell(&a, "NGC 1275").unwrap(), Cell::Str("NGC 1275".into()));
+        assert!(parse_cell(&a, "much too long").is_err());
+        let v = col(ColKind::Other, "3E", Elem::F32, 3, 1.0, 0.0, None);
+        assert!(parse_cell(&v, "1").is_err());
+    }
+
+    #[test]
+    fn set_and_clear_cells_replace_each_other() {
+        let mut e = EditState::default();
+        e.clear_cells(10, &[1, 2], &[0]);
+        e.set_cells(10, vec![(1, 0, Cell::Int(5)), (20, 0, Cell::Int(1))]);
+        assert_eq!(e.value(0, 1), Some(&Cell::Int(5)));
+        assert!(!e.is_cleared(0, 1) && e.is_cleared(0, 2));
+        e.clear_cells(10, &[1], &[0]);
+        assert_eq!(e.value(0, 1), None);
+        assert!(e.is_cleared(0, 1));
+        e.set_cells(10, vec![(3, 1, Cell::Str("x".into())), (3, 1, Cell::Null)]);
+        assert_eq!(e.value(1, 3), None);
+        assert!(e.is_cleared(1, 3) && e.touched(1));
+        let mut cells = vec![Cell::Int(0); 4];
+        e.set_cells(10, vec![(0, 0, Cell::Int(9))]);
+        e.patch(0, &mut cells);
+        assert_eq!(cells, [Cell::Int(9), Cell::Null, Cell::Null, Cell::Int(0)]);
     }
 
     #[test]

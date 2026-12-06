@@ -147,6 +147,9 @@ pub struct Column {
     pub repeat: usize,
     /// Scalar numeric / logical / string columns can drive a sort.
     pub sortable: bool,
+    /// Cells can be typed into / pasted over (scalars and strings; not
+    /// vectors or generated index columns).
+    pub editable: bool,
     #[serde(skip)]
     layout: Layout,
 }
@@ -276,6 +279,7 @@ impl<'f> Table<'f> {
                 kind,
                 repeat,
                 sortable,
+                editable: kind != ColKind::Other,
                 layout,
             });
         }

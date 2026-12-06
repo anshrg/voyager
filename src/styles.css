@@ -1885,6 +1885,11 @@ table.cards td {
   text-align: right;
 }
 
+/* The ″ unit sits right against its number (cancels the group gap). */
+.probe-unit {
+  margin-left: -4px;
+}
+
 /* ---- crossmatch panel: sectioned form, flat controls ---- */
 .xm-panel {
   width: 380px;
@@ -2224,4 +2229,26 @@ body,
 
 .tg.gdrag {
   cursor: grab;
+}
+
+/* In-place cell editor (double-click / Enter / F2), floated over its cell. */
+.table-cell-editor {
+  position: fixed;
+  z-index: 900;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0 6px;
+  font: inherit;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--fg);
+  background: var(--bg);
+  border: 2px solid var(--accent);
+  border-radius: 2px;
+  outline: none;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+}
+
+.table-cell-editor.num {
+  text-align: right;
 }

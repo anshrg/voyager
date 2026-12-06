@@ -279,6 +279,7 @@ fn merged_columns(left: &[Column], right: &[Column]) -> Vec<Column> {
         kind: ColKind::Float,
         repeat: 1,
         sortable: true,
+        editable: true,
         // Never consulted — Joined::cell answers this column directly.
         layout: Layout::Binary { offset: 0, elem: Elem::F64, repeat: 1, scale: 1.0, zero: 0.0, tnull: None },
     });
@@ -322,6 +323,7 @@ mod tests {
             kind: ColKind::Float,
             repeat: 1,
             sortable: true,
+            editable: true,
             layout: Layout::Binary { offset: 0, elem: Elem::F64, repeat: 1, scale: 1.0, zero: 0.0, tnull: None },
         };
         let left = vec![mk("RA"), mk("FLUX_A")];
@@ -345,6 +347,7 @@ mod tests {
             kind: ColKind::Float,
             repeat: 1,
             sortable: true,
+            editable: true,
             layout: Layout::Binary { offset: 0, elem: Elem::F64, repeat: 1, scale: 1.0, zero: 0.0, tnull: None },
         };
         let merged = merged_columns(&[mk("SEPARATION")], &[mk("X")]);

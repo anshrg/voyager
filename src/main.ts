@@ -2760,7 +2760,7 @@ function buildUi(): void {
     "Keep only rows inside the region, nearest first (↺ in the table bar or Esc returns to your previous sort; × removes the filter)";
   probeFilterBtn.addEventListener("click", () => void probeCoordinate(probeBox.value, "filter"));
   const probeGroup = el("div", "probe-group");
-  probeGroup.append(probeBox, el("span", "probe-label", "within"), probeRadius, el("span", "probe-label", "″"), probeShape, probeFilterBtn);
+  probeGroup.append(probeBox, el("span", "probe-label", "within"), probeRadius, el("span", "probe-label probe-unit", "″"), probeShape, probeFilterBtn);
   tableControls.append(
     overlayBtn,
     clearOverlayBtn,
