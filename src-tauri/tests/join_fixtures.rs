@@ -138,17 +138,11 @@ fn joined_export_round_trips_through_reader() {
     for out_row in 0..exported.nrows {
         let src_row = view[out_row as usize];
         for col in 0..j.columns().len() {
-            let want = match j.cell(col, src_row) {
-                // Unmatched int/logical cells export as zero (no TNULL yet).
-                Cell::Null if !matches!(exported.cell(col, out_row), Cell::Null) => {
-                    let got = exported.cell(col, out_row);
-                    assert!(
-                        got == Cell::Int(0) || got == Cell::Str(String::new()) || got == Cell::Bool(false),
-                        "null col {col} row {out_row} exported as {got:?}"
-                    );
-                    continue;
-                }
-                c => c,
+            // Unmatched sides export as real nulls (NaN / TNULL / undefined
+            // logical); only strings come back as "" (FITS has no string null).
+            let want = match (j.cell(col, src_row), &j.columns()[col].kind) {
+                (Cell::Null, voyager_lib::table::ColKind::Str) => Cell::Str(String::new()),
+                (c, _) => c,
             };
             assert_eq!(exported.cell(col, out_row), want, "col {col} out-row {out_row}");
         }
@@ -175,11 +169,9 @@ fn joined_export_column_subset() {
         assert_eq!(out.columns[k].name, j.columns()[c].name);
     }
     for r in 0..out.nrows {
-        // Matched rows compare exactly; the B-only row's left ID exports as 0.
+        // Every cell compares exactly, the B-only row's nulls included.
         assert_eq!(out.cell(1, r), j.cell(sel[1], r), "right col row {r}");
-        if rows[r as usize].a.is_some() {
-            assert_eq!(out.cell(0, r), j.cell(sel[0], r), "sep row {r}");
-            assert_eq!(out.cell(2, r), j.cell(0, r), "left col row {r}");
-        }
+        assert_eq!(out.cell(0, r), j.cell(sel[0], r), "sep row {r}");
+        assert_eq!(out.cell(2, r), j.cell(0, r), "left col row {r}");
     }
 }

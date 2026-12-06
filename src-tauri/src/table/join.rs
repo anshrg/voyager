@@ -7,7 +7,7 @@
 //! matched rows have both sides; unmatched rows have `a: None` or `b: None`,
 //! and that side's cells plus the separation render as `Cell::Null`.
 
-use super::write::{check_cols, field_span, pick_fields, write_bintable, OutColumn};
+use super::write::{export_rows, field_span, null_fill, OutColumn, RawCol, RawRows};
 use super::{bin_field_bytes, Cell, ColKind, Column, Elem, Layout, RowSource, Table};
 use std::path::Path;
 
@@ -111,13 +111,16 @@ pub struct Joined<'a, 'b, 'r> {
     rows: &'r [JoinRow],
     columns: Vec<Column>,
     n_left: usize,
+    /// Raw field-region widths of A and B rows (export), or why not.
+    raw_w: Result<(usize, usize), String>,
 }
 
 impl<'a, 'b, 'r> Joined<'a, 'b, 'r> {
     pub fn new(left: Table<'a>, right: Table<'b>, rows: &'r [JoinRow]) -> Joined<'a, 'b, 'r> {
         let columns = merged_columns(&left.columns, &right.columns);
         let n_left = left.columns.len();
-        Joined { left, right, rows, columns, n_left }
+        let raw_w = contiguous_width(&left).and_then(|l| Ok((l, contiguous_width(&right)?)));
+        Joined { left, right, rows, columns, n_left, raw_w }
     }
 
     /// Index of the appended separation column.
@@ -128,8 +131,8 @@ impl<'a, 'b, 'r> Joined<'a, 'b, 'r> {
     /// Export the join — mapped through `view` when present — as a real FITS
     /// BINTABLE: raw A-row bytes ++ raw B-row bytes ++ big-endian f64
     /// separation (arcsec), or only the `select`ed columns in that order.
-    /// An unmatched side is written as a null row (NaN
-    /// floats, zero ints, blank strings) with a NaN separation.
+    /// An unmatched side is written as nulls (NaN floats, `TNULL` ints,
+    /// blank strings, undefined logicals) with a NaN separation.
     pub fn export(
         &self,
         view: Option<&[u64]>,
@@ -137,112 +140,78 @@ impl<'a, 'b, 'r> Joined<'a, 'b, 'r> {
         extname: Option<&str>,
         out_path: &Path,
     ) -> Result<u64, String> {
-        let left_w = contiguous_width(&self.left)?;
-        let right_w = contiguous_width(&self.right)?;
-        let row_width = left_w + right_w + 8;
-        let null_left = null_row(&self.left.columns, left_w);
-        let null_right = null_row(&self.right.columns, right_w);
+        export_rows(self, view, select, None, extname, out_path)
+    }
+}
 
-        let mut cols: Vec<OutColumn> = Vec::with_capacity(self.columns.len());
+impl RawRows for Joined<'_, '_, '_> {
+    fn raw_columns(&self) -> Result<Vec<RawCol>, String> {
+        let (left_w, right_w) = self.raw_w.clone()?;
+        let n_right = self.right.columns.len();
+        let mut out = Vec::with_capacity(self.columns.len());
         for (i, meta) in self.columns.iter().enumerate() {
-            let src = if i < self.n_left {
-                Some(&self.left.columns[i])
-            } else if i < self.n_left + self.right.columns.len() {
-                Some(&self.right.columns[i - self.n_left])
+            let (src, base) = if i < self.n_left {
+                (&self.left.columns[i], 0)
+            } else if i < self.n_left + n_right {
+                (&self.right.columns[i - self.n_left], left_w)
             } else {
-                None // Separation
+                // Separation: the merged column's own (F64) metadata.
+                (meta, left_w + right_w)
             };
-            let mut out = match src {
-                Some(c) => OutColumn::from_column(c),
-                None => OutColumn {
-                    name: String::new(),
-                    tform: "D".to_string(),
-                    unit: Some("arcsec".to_string()),
-                    tscal: None,
-                    tzero: None,
-                },
-            };
-            out.name = meta.name.clone(); // suffixed names
-            cols.push(out);
+            let (off, w) = field_span(src).unwrap_or((0, 8));
+            let mut oc = OutColumn::from_column(src);
+            oc.name = meta.name.clone(); // suffixed names
+            out.push(RawCol { out: oc, span: (base + off, w), null: null_fill(src) });
         }
+        Ok(out)
+    }
 
-        // Byte span of every output column in the full joined row, for a
-        // column subset/reorder (fields still copied verbatim).
-        let spans: Option<Vec<(usize, usize)>> = match select {
-            None => None,
-            Some(sel) => {
-                check_cols(sel, self.columns.len())?;
-                let n_right = self.right.columns.len();
-                let span = |i: usize| -> (usize, usize) {
-                    if i < self.n_left {
-                        field_span(&self.left.columns[i]).unwrap()
-                    } else if i < self.n_left + n_right {
-                        let (o, w) = field_span(&self.right.columns[i - self.n_left]).unwrap();
-                        (left_w + o, w)
-                    } else {
-                        (left_w + right_w, 8)
-                    }
-                };
-                Some(sel.iter().map(|&i| span(i)).collect())
-            }
-        };
-        let (cols, out_width) = match (select, &spans) {
-            (Some(sel), Some(sp)) => (
-                sel.iter().map(|&i| cols[i].clone()).collect::<Vec<_>>(),
-                sp.iter().map(|s| s.1).sum(),
+    fn raw_row(&self, i: u64) -> Result<Vec<u8>, String> {
+        let (left_w, right_w) = self.raw_w.clone()?;
+        let jr = self
+            .rows
+            .get(i as usize)
+            .ok_or_else(|| format!("join row {i} out of range"))?;
+        let mut bytes = Vec::with_capacity(left_w + right_w + 8);
+        // An absent side's bytes are never copied (`side_null` → null fill).
+        match jr.a {
+            Some(a) => bytes.extend_from_slice(
+                &self.left.row_bytes(a).ok_or_else(|| format!("left row {a} out of range"))?[..left_w],
             ),
-            _ => (cols, row_width),
-        };
-        let nrows = view.map(|v| v.len() as u64).unwrap_or(self.rows.len() as u64);
-        let full_row = |i: u64| -> Result<Vec<u8>, String> {
-            let jr = self
-                .rows
-                .get(i as usize)
-                .ok_or_else(|| format!("join row {i} out of range"))?;
-            let mut bytes = Vec::with_capacity(row_width);
-            match jr.a {
-                Some(a) => {
-                    let ra = self
-                        .left
-                        .row_bytes(a)
-                        .ok_or_else(|| format!("left row {a} out of range"))?;
-                    bytes.extend_from_slice(&ra[..left_w]);
-                }
-                None => bytes.extend_from_slice(&null_left),
-            }
-            match jr.b {
-                Some(b) => {
-                    let rb = self
-                        .right
-                        .row_bytes(b)
-                        .ok_or_else(|| format!("right row {b} out of range"))?;
-                    bytes.extend_from_slice(&rb[..right_w]);
-                }
-                None => bytes.extend_from_slice(&null_right),
-            }
-            let sep_arcsec = jr.sep_deg.map(|s| s * 3600.0).unwrap_or(f64::NAN);
-            bytes.extend_from_slice(&sep_arcsec.to_be_bytes());
-            Ok(bytes)
-        };
-        let row_of = |i: u64| -> Result<Vec<u8>, String> {
-            let bytes = full_row(i)?;
-            match &spans {
-                Some(sp) => pick_fields(&bytes, sp),
-                None => Ok(bytes),
-            }
-        };
-        let mut rows: Box<dyn Iterator<Item = Result<Vec<u8>, String>>> = match view {
-            Some(v) => Box::new(v.iter().map(|&i| row_of(i))),
-            None => Box::new((0..self.rows.len() as u64).map(row_of)),
-        };
+            None => bytes.resize(left_w, 0),
+        }
+        match jr.b {
+            Some(b) => bytes.extend_from_slice(
+                &self.right.row_bytes(b).ok_or_else(|| format!("right row {b} out of range"))?[..right_w],
+            ),
+            None => bytes.resize(left_w + right_w, 0),
+        }
+        let sep_arcsec = jr.sep_deg.map(|s| s * 3600.0).unwrap_or(f64::NAN);
+        bytes.extend_from_slice(&sep_arcsec.to_be_bytes());
+        Ok(bytes)
+    }
 
-        let file = std::fs::File::create(out_path)
-            .map_err(|e| format!("create {}: {e}", out_path.display()))?;
-        let mut out = std::io::BufWriter::new(file);
-        let written = write_bintable(&mut out, extname, &cols, out_width, nrows, &mut rows)?;
-        use std::io::Write as _;
-        out.flush().map_err(|e| format!("write failed: {e}"))?;
-        Ok(written)
+    fn side_null(&self, r: u64, col: usize) -> bool {
+        let Some(jr) = self.rows.get(r as usize) else {
+            return false;
+        };
+        if col < self.n_left {
+            jr.a.is_none()
+        } else if col < self.n_left + self.right.columns.len() {
+            jr.b.is_none()
+        } else {
+            jr.sep_deg.is_none()
+        }
+    }
+
+    fn may_side_null(&self, col: usize) -> bool {
+        if col < self.n_left {
+            self.rows.iter().any(|r| r.a.is_none())
+        } else if col < self.n_left + self.right.columns.len() {
+            self.rows.iter().any(|r| r.b.is_none())
+        } else {
+            self.rows.iter().any(|r| r.sep_deg.is_none())
+        }
     }
 }
 
@@ -311,7 +280,7 @@ fn merged_columns(left: &[Column], right: &[Column]) -> Vec<Column> {
         repeat: 1,
         sortable: true,
         // Never consulted — Joined::cell answers this column directly.
-        layout: Layout::Binary { offset: 0, elem: Elem::F64, repeat: 1, scale: 1.0, zero: 0.0 },
+        layout: Layout::Binary { offset: 0, elem: Elem::F64, repeat: 1, scale: 1.0, zero: 0.0, tnull: None },
     });
     out
 }
@@ -338,37 +307,6 @@ fn contiguous_width(t: &Table) -> Result<usize, String> {
     Ok(w)
 }
 
-/// The row bytes for an unmatched side: NaN floats, zero ints/logical,
-/// blank strings.
-fn null_row(cols: &[Column], width: usize) -> Vec<u8> {
-    let mut row = vec![0u8; width];
-    let mut offset = 0usize;
-    for c in cols {
-        let Layout::Binary { elem, repeat, .. } = &c.layout else {
-            continue;
-        };
-        let field = bin_field_bytes(&c.tform, *elem, *repeat);
-        match elem {
-            Elem::Char => row[offset..offset + field].fill(b' '),
-            Elem::F32 => {
-                for i in 0..*repeat {
-                    row[offset + i * 4..offset + i * 4 + 4]
-                        .copy_from_slice(&f32::NAN.to_be_bytes());
-                }
-            }
-            Elem::F64 => {
-                for i in 0..*repeat {
-                    row[offset + i * 8..offset + i * 8 + 8]
-                        .copy_from_slice(&f64::NAN.to_be_bytes());
-                }
-            }
-            _ => {} // ints/logical/opaque stay zero
-        }
-        offset += field;
-    }
-    row
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,7 +322,7 @@ mod tests {
             kind: ColKind::Float,
             repeat: 1,
             sortable: true,
-            layout: Layout::Binary { offset: 0, elem: Elem::F64, repeat: 1, scale: 1.0, zero: 0.0 },
+            layout: Layout::Binary { offset: 0, elem: Elem::F64, repeat: 1, scale: 1.0, zero: 0.0, tnull: None },
         };
         let left = vec![mk("RA"), mk("FLUX_A")];
         let right = vec![mk("ra"), mk("FLUX_B")];
@@ -407,7 +345,7 @@ mod tests {
             kind: ColKind::Float,
             repeat: 1,
             sortable: true,
-            layout: Layout::Binary { offset: 0, elem: Elem::F64, repeat: 1, scale: 1.0, zero: 0.0 },
+            layout: Layout::Binary { offset: 0, elem: Elem::F64, repeat: 1, scale: 1.0, zero: 0.0, tnull: None },
         };
         let merged = merged_columns(&[mk("SEPARATION")], &[mk("X")]);
         assert_eq!(merged.last().unwrap().name, "Separation_");
@@ -449,31 +387,5 @@ mod tests {
         let rows = build_rows(&pairs, 3, 3, JoinType::All1);
         let ab: Vec<_> = rows.iter().map(|r| (r.a, r.b)).collect();
         assert_eq!(ab, [(Some(0), Some(2)), (Some(0), Some(0)), (Some(1), Some(1)), (Some(2), None)]);
-    }
-
-    #[test]
-    fn null_row_fills_by_type() {
-        let mk = |tform: &str, elem: Elem, repeat: usize, offset: usize| Column {
-            index: 0,
-            name: "C".to_string(),
-            unit: None,
-            tform: tform.to_string(),
-            kind: ColKind::Float,
-            repeat,
-            sortable: false,
-            layout: Layout::Binary { offset, elem, repeat, scale: 1.0, zero: 0.0 },
-        };
-        let cols = vec![
-            mk("J", Elem::I32, 1, 0),
-            mk("E", Elem::F32, 1, 4),
-            mk("4A", Elem::Char, 4, 8),
-            mk("2D", Elem::F64, 2, 12),
-        ];
-        let row = null_row(&cols, 4 + 4 + 4 + 16);
-        assert_eq!(&row[0..4], &[0, 0, 0, 0]);
-        assert!(f32::from_be_bytes(row[4..8].try_into().unwrap()).is_nan());
-        assert_eq!(&row[8..12], b"    ");
-        assert!(f64::from_be_bytes(row[12..20].try_into().unwrap()).is_nan());
-        assert!(f64::from_be_bytes(row[20..28].try_into().unwrap()).is_nan());
     }
 }

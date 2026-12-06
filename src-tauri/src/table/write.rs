@@ -8,10 +8,14 @@
 //! and re-encoded, so export can't drift from what the viewer shows.
 //!
 //! v1 scope: BINTABLE sources only (ASCII tables error cleanly — BACKLOG);
-//! TTYPE/TFORM/TUNIT/TSCAL/TZERO cards are carried over. TNULL/TDISP aren't
-//! parsed by the reader yet, so they aren't carried either (same BACKLOG).
+//! TTYPE/TFORM/TUNIT/TSCAL/TZERO/TNULL cards are carried over (TDISP isn't
+//! parsed yet). Undefined values — session edits that cleared a cell, or a
+//! join's unmatched side — are written as NaN / blank / logical 0, and for
+//! integers as `TNULLn` (a type-minimum sentinel is declared when the
+//! source column had none).
 
-use super::{bin_field_bytes, Column, Layout, Table};
+use super::edit::EditState;
+use super::{bin_field_bytes, Column, Elem, Layout, RowSource, Table};
 use std::io::Write;
 use std::path::Path;
 
@@ -26,16 +30,17 @@ pub struct OutColumn {
     pub unit: Option<String>,
     pub tscal: Option<f64>,
     pub tzero: Option<f64>,
+    /// `TNULLn` (integer columns): the raw value meaning "undefined".
+    pub tnull: Option<i64>,
 }
 
 impl OutColumn {
-    /// Carry over a source column's cards. `scale`/`zero` live in the
-    /// layout; only non-default values become cards.
+    /// Carry over a source column's cards. `scale`/`zero`/`tnull` live in
+    /// the layout; only non-default values become cards.
     pub fn from_column(c: &Column) -> OutColumn {
-        let (scale, zero) = match &c.layout {
-            Layout::Binary { scale, zero, .. } | Layout::Ascii { scale, zero, .. } => {
-                (*scale, *zero)
-            }
+        let (scale, zero, tnull) = match &c.layout {
+            Layout::Binary { scale, zero, tnull, .. } => (*scale, *zero, *tnull),
+            Layout::Ascii { scale, zero, .. } => (*scale, *zero, None),
         };
         OutColumn {
             name: c.name.clone(),
@@ -43,7 +48,13 @@ impl OutColumn {
             unit: c.unit.clone(),
             tscal: (scale != 1.0).then_some(scale),
             tzero: (zero != 0.0).then_some(zero),
+            tnull,
         }
+    }
+
+    /// A plain 64-bit integer column (generated index columns).
+    pub fn int64(name: &str) -> OutColumn {
+        OutColumn { name: name.to_string(), tform: "K".to_string(), unit: None, tscal: None, tzero: None, tnull: None }
     }
 }
 
@@ -94,6 +105,9 @@ pub fn write_bintable(
         if let Some(z) = c.tzero {
             h.float(&format!("TZERO{j}"), z, "");
         }
+        if let Some(n) = c.tnull {
+            h.int(&format!("TNULL{j}"), n, "");
+        }
     }
     out.write_all(&h.finish()).map_err(io)?;
 
@@ -129,19 +143,6 @@ pub(crate) fn field_span(c: &Column) -> Option<(usize, usize)> {
     }
 }
 
-/// Re-pack rows down to the fields at `spans` (in that order): a column
-/// subset/reorder that still copies each field's bytes verbatim.
-pub(crate) fn pick_fields(row: &[u8], spans: &[(usize, usize)]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(spans.iter().map(|s| s.1).sum());
-    for &(off, w) in spans {
-        out.extend_from_slice(
-            row.get(off..off + w)
-                .ok_or_else(|| "field past the end of its row".to_string())?,
-        );
-    }
-    Ok(out)
-}
-
 /// Validate a requested column subset against `ncols`.
 pub(crate) fn check_cols(cols: &[usize], ncols: usize) -> Result<(), String> {
     if cols.is_empty() {
@@ -153,9 +154,187 @@ pub(crate) fn check_cols(cols: &[usize], ncols: usize) -> Result<(), String> {
     }
 }
 
+/// How to write an undefined value into a field: the bytes to fill it with,
+/// and — for integer columns that had no `TNULL` — the sentinel that must
+/// be declared as `TNULLn` once a null is actually written.
+#[derive(Debug, Clone)]
+pub struct NullFill {
+    pub bytes: Vec<u8>,
+    pub new_tnull: Option<i64>,
+}
+
+/// The null encoding for a BINTABLE column: NaN floats, blank strings,
+/// logical 0 ("undefined"), and integers set to the column's `TNULL` (or a
+/// type-minimum sentinel declared as a new `TNULL`). Bit/complex/var-length
+/// fields are zeroed.
+pub fn null_fill(c: &Column) -> NullFill {
+    let Layout::Binary { elem, repeat, tnull, .. } = &c.layout else {
+        return NullFill { bytes: Vec::new(), new_tnull: None };
+    };
+    let width = bin_field_bytes(&c.tform, *elem, *repeat);
+    let mut new_tnull = None;
+    let mut sentinel = |default: i64| -> i64 {
+        match tnull {
+            Some(t) => *t,
+            None => {
+                new_tnull = Some(default);
+                default
+            }
+        }
+    };
+    let one: Vec<u8> = match elem {
+        Elem::Char => vec![b' '],
+        Elem::Logical => vec![0],
+        Elem::F32 => f32::NAN.to_be_bytes().to_vec(),
+        Elem::F64 => f64::NAN.to_be_bytes().to_vec(),
+        Elem::U8 => vec![sentinel(255) as u8],
+        Elem::I16 => (sentinel(i16::MIN as i64) as i16).to_be_bytes().to_vec(),
+        Elem::I32 => (sentinel(i32::MIN as i64) as i32).to_be_bytes().to_vec(),
+        Elem::I64 => sentinel(i64::MIN).to_be_bytes().to_vec(),
+        Elem::Opaque(_) => vec![0],
+    };
+    let mut bytes = Vec::with_capacity(width);
+    while bytes.len() < width {
+        bytes.extend_from_slice(&one);
+    }
+    bytes.truncate(width);
+    NullFill { bytes, new_tnull }
+}
+
+/// One exportable column of a raw-row source.
+#[derive(Debug, Clone)]
+pub struct RawCol {
+    pub out: OutColumn,
+    /// Byte span within `RawRows::raw_row`.
+    pub span: (usize, usize),
+    pub null: NullFill,
+}
+
+/// A table whose rows can be emitted as raw BINTABLE bytes: a FITS table
+/// (its own rows) or a join (A-row ++ B-row ++ separation). One `RawCol`
+/// per `RowSource` column, in column order.
+pub trait RawRows: RowSource {
+    fn raw_columns(&self) -> Result<Vec<RawCol>, String>;
+    /// The full raw row `r` (at least as wide as every span).
+    fn raw_row(&self, r: u64) -> Result<Vec<u8>, String>;
+    /// Is column `col` of row `r` structurally undefined (a join's unmatched
+    /// side)? Such fields are written with the column's null encoding.
+    fn side_null(&self, _r: u64, _col: usize) -> bool {
+        false
+    }
+    /// Can `side_null` ever be true for `col`? (Decides `TNULL` cards.)
+    fn may_side_null(&self, _col: usize) -> bool {
+        false
+    }
+}
+
+impl RawRows for Table<'_> {
+    fn raw_columns(&self) -> Result<Vec<RawCol>, String> {
+        self.columns
+            .iter()
+            .map(|c| match field_span(c) {
+                Some(span) => Ok(RawCol { out: OutColumn::from_column(c), span, null: null_fill(c) }),
+                None => Err("exporting ASCII tables is not supported yet".to_string()),
+            })
+            .collect()
+    }
+
+    fn raw_row(&self, r: u64) -> Result<Vec<u8>, String> {
+        self.row_bytes(r)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| format!("row {r} out of range (file truncated?)"))
+    }
+}
+
+/// Export `src`'s rows — in `rows` order — as a new FITS file at
+/// `out_path`. `select` picks/reorders columns (`None` = all); indices past
+/// the source's columns are `edits`' generated index columns. Fields are
+/// copied verbatim, except cells cleared in `edits` (or a join's unmatched
+/// side), which get the column's null encoding. Returns the rows written.
+pub fn export_rows<T: RawRows + ?Sized>(
+    src: &T,
+    rows: Option<&[u64]>,
+    select: Option<&[usize]>,
+    edits: Option<&EditState>,
+    extname: Option<&str>,
+    out_path: &Path,
+) -> Result<u64, String> {
+    let raw = src.raw_columns()?;
+    let n_src = raw.len();
+    let n_all = n_src + edits.map_or(0, |e| e.index_cols.len());
+    let all: Vec<usize> = (0..n_all).collect();
+    let select = select.unwrap_or(&all);
+    check_cols(select, n_all)?;
+
+    enum Field<'c> {
+        Src { col: usize, rc: &'c RawCol, nullable: bool },
+        Index,
+    }
+    let mut cards = Vec::with_capacity(select.len());
+    let mut fields = Vec::with_capacity(select.len());
+    let mut width = 0usize;
+    for &c in select {
+        if c < n_src {
+            let rc = &raw[c];
+            let cleared = edits.is_some_and(|e| e.has_clears(c));
+            let nullable = cleared || src.may_side_null(c);
+            let mut out = rc.out.clone();
+            if nullable && out.tnull.is_none() {
+                out.tnull = rc.null.new_tnull;
+            }
+            cards.push(out);
+            width += rc.span.1;
+            fields.push(Field::Src { col: c, rc, nullable });
+        } else {
+            let name = &edits.unwrap().index_cols[c - n_src];
+            cards.push(OutColumn::int64(name));
+            width += 8;
+            fields.push(Field::Index);
+        }
+    }
+
+    let nrows = rows.map_or(src.nrows(), |v| v.len() as u64);
+    let row_of = |r: u64| -> Result<Vec<u8>, String> {
+        let bytes = src.raw_row(r)?;
+        let mut out = Vec::with_capacity(width);
+        for f in &fields {
+            match f {
+                Field::Src { col, rc, nullable } => {
+                    let null = *nullable
+                        && (src.side_null(r, *col) || edits.is_some_and(|e| e.is_cleared(*col, r)));
+                    if null {
+                        out.extend_from_slice(&rc.null.bytes);
+                    } else {
+                        let (off, w) = rc.span;
+                        out.extend_from_slice(
+                            bytes
+                                .get(off..off + w)
+                                .ok_or_else(|| "field past the end of its row".to_string())?,
+                        );
+                    }
+                }
+                Field::Index => out.extend_from_slice(&(r as i64).to_be_bytes()),
+            }
+        }
+        Ok(out)
+    };
+    let mut iter: Box<dyn Iterator<Item = Result<Vec<u8>, String>>> = match rows {
+        Some(v) => Box::new(v.iter().map(|&r| row_of(r))),
+        None => Box::new((0..src.nrows()).map(&row_of)),
+    };
+
+    let file = std::fs::File::create(out_path)
+        .map_err(|e| format!("create {}: {e}", out_path.display()))?;
+    let mut out = std::io::BufWriter::new(file);
+    let written = write_bintable(&mut out, extname, &cards, width, nrows, &mut iter)?;
+    out.flush().map_err(|e| format!("write failed: {e}"))?;
+    Ok(written)
+}
+
 /// Export a table's rows — mapped through `view` (a row-index permutation,
-/// `None` = native order) — as a new FITS file at `out_path`. Returns the
-/// number of rows written.
+/// `None` = native order) — as a new FITS file at `out_path`, optionally
+/// only the `cols` columns in that order. Returns the number of rows
+/// written.
 pub fn export_view(
     table: &Table,
     view: Option<&[u64]>,
@@ -163,51 +342,7 @@ pub fn export_view(
     extname: Option<&str>,
     out_path: &Path,
 ) -> Result<u64, String> {
-    // Raw row copy is only exact for BINTABLE layouts.
-    if table
-        .columns
-        .iter()
-        .any(|c| matches!(c.layout, Layout::Ascii { .. }))
-    {
-        return Err("exporting ASCII tables is not supported yet".to_string());
-    }
-    let nrows = view.map(|v| v.len() as u64).unwrap_or(table.nrows);
-    // A column subset re-packs each row from the chosen fields.
-    let (out_cols, spans, row_width): (Vec<OutColumn>, Option<Vec<(usize, usize)>>, usize) = match cols {
-        None => (
-            table.columns.iter().map(OutColumn::from_column).collect(),
-            None,
-            table.row_width,
-        ),
-        Some(cols) => {
-            check_cols(cols, table.columns.len())?;
-            let spans: Vec<(usize, usize)> =
-                cols.iter().map(|&c| field_span(&table.columns[c]).unwrap()).collect();
-            let w = spans.iter().map(|s| s.1).sum();
-            (cols.iter().map(|&c| OutColumn::from_column(&table.columns[c])).collect(), Some(spans), w)
-        }
-    };
-
-    let row_of = |r: u64| -> Result<Vec<u8>, String> {
-        let bytes = table
-            .row_bytes(r)
-            .ok_or_else(|| format!("row {r} out of range (file truncated?)"))?;
-        match &spans {
-            Some(sp) => pick_fields(bytes, sp),
-            None => Ok(bytes.to_vec()),
-        }
-    };
-    let mut rows: Box<dyn Iterator<Item = Result<Vec<u8>, String>>> = match view {
-        Some(v) => Box::new(v.iter().map(|&r| row_of(r))),
-        None => Box::new((0..table.nrows).map(&row_of)),
-    };
-
-    let file = std::fs::File::create(out_path)
-        .map_err(|e| format!("create {}: {e}", out_path.display()))?;
-    let mut out = std::io::BufWriter::new(file);
-    let written = write_bintable(&mut out, extname, &out_cols, row_width, nrows, &mut rows)?;
-    out.flush().map_err(|e| format!("write failed: {e}"))?;
-    Ok(written)
+    export_rows(table, view, cols, None, extname, out_path)
 }
 
 // ---- header card formatting -------------------------------------------------
@@ -335,6 +470,7 @@ mod tests {
                 repeat: 1,
                 scale: 1.0,
                 zero: 32768.0, // unsigned-short convention
+                tnull: Some(-1),
             },
         };
         let out = OutColumn::from_column(&col);
@@ -343,6 +479,7 @@ mod tests {
         assert_eq!(out.unit.as_deref(), Some("adu"));
         assert_eq!(out.tscal, None, "default scale writes no card");
         assert_eq!(out.tzero, Some(32768.0));
+        assert_eq!(out.tnull, Some(-1));
     }
 
     #[test]
@@ -353,6 +490,7 @@ mod tests {
             unit: None,
             tscal: None,
             tzero: None,
+            tnull: None,
         }];
         let mut rows = vec![Ok(vec![0u8; 3])].into_iter();
         let mut out = Vec::new();
@@ -368,6 +506,7 @@ mod tests {
             unit: None,
             tscal: None,
             tzero: None,
+            tnull: None,
         }];
         let mut rows = vec![Ok(vec![0u8; 4])].into_iter();
         let mut out = Vec::new();

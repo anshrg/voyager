@@ -5,12 +5,38 @@
 > history lives in `git log`. New feature ideas go to `BACKLOG.md`, durable
 > decisions with rationale to `CLAUDE.md`.
 
-## M4 table polish (#2) + M5 match modes (#10) — branch `issue-2-m4-polish` (PR #27), round 2 awaiting user verification
+## M4 table polish (#2) + M5 match modes (#10) — branch `issue-2-m4-polish` (PR #27), round 3 awaiting user verification
+
+Round 2 results (user, 2026-12-05): everything passed except Esc → previous sort (focus was on the Filter button, so the table never saw the key; Esc is now also routed app-wide via `TableView.escape()`). The user dropped the `row` gutter column; `#` is now 0-based.
+
+**Round 3: session edits** (spreadsheet-style; the file on disk is never modified, Export writes the edits):
+- Backend: `table/edit.rs`.
+  - `EditState` holds deleted rows (bitset), a custom row order `base` over all rows, cleared cells (a bitset per column), and generated `index_cols`.
+  - `Edited<T>` is a `RowSource` wrapper (index columns appended; cleared cells → Null). `build_view_over` starts from `EditState::order` (base minus deleted); ties keep base order. A custom order disables cone nearest-first.
+  - `move_rows` bakes the shown order (sort / nearest-first) into the base, with hidden rows kept in place, then moves the rows.
+  - Commands: `table_edit` (op: deleteRows / clearCells / moveRows with view-position ranges, or addIndexColumn) and `table_undo` (snapshot stack, 100 deep). Both invalidate the cached view.
+  - Edits are applied in `table_columns`, `table_rows`, `table_view_pos`, `table_columns_f64` (deleted rows → NaN), crossmatch (deleted or cleared positions never match; deleted rows dropped from outer joins), and both exports (`use_view` off still means edited order minus deleted rows).
+- FITS export is one generic path, `write::export_rows` over the `RawRows` trait (Table and Joined). Nulls (cleared cells, a join's unmatched side) are written as NaN / blanks / logical 0 / **TNULL** for ints (a type-minimum sentinel is declared when the column had none).
+  - The reader now parses `TNULLn`.
+  - This fixes the old wart where unmatched join int cells exported as 0; the join tests are now exact.
+  - astropy masks the cleared cells correctly (checked by hand).
+- Frontend:
+  - ⌫ clears cells; ⌘X cuts; ⌘⌫ deletes rows (or columns when columns are selected); ⌘Z undoes. Keys typed into filter inputs are ignored by these shortcuts.
+  - Right-click menus on headers and on cells/gutter.
+  - Drag selected row numbers to move rows. This turns the sort off, because the sort becomes the row order; undo restores the sort.
+  - Column delete is frontend layout (`st.deleted`); undo restores it.
+  - Insert index column = backend `INDEX` column (native row), placed left of the clicked column.
+  - `TableView.exportColumns` makes export skip deleted columns.
+- Gates: `tests/table_edit.rs` (views, FITS round trip incl. TNULL and index column, CSV) and `edit.rs` unit tests (move semantics). Rust total 116.
+
+**Other round 3**:
+- All native controls are flat: global `select`, checkbox, colour well, range and number rules at the end of styles.css.
+- `overscroll-behavior: none` everywhere (no rubber-band gap beside the columns).
 
 Round 1 results (user, 2026-12-05): filters, column menu, matching and per-table memory passed. Drag passed only after a tweak. Copy passed but the user wanted a spreadsheet model. Export failed: they used FITS, which wrote all columns. Everything below is the round-2 state.
 
 **Table viewer** (`src/render/table.ts`, spreadsheet-style):
-- **Gutter**: two sticky-left columns. `#` is the view position (1-based, like Sheets) and `row` is the native FITS row (0-based, like astropy). The user asked for both; drop one if it feels crowded. `table_rows` now returns `index` (native rows), and `load(path, hdu, totalRows)` sizes the gutter.
+- **Gutter**: one sticky-left `#` column, the view position, 0-based (round 3; a native-row ID is the generated INDEX column).
 - **Header rows**: names (with the ▲▼/⇅ sort control at the right end), units (shown only if any visible column has one; no longer inline after the name), and the filter row. Each starts with a gutter label: the names row's label selects all names, the units row's selects all units.
 - **Selection** (`Sel` union):
   - A cell click selects that cell and still locates the row on the image.

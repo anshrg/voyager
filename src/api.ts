@@ -402,6 +402,33 @@ export async function tableViewPos(
   return r.pos;
 }
 
+/** View positions as inclusive [lo, hi] ranges. */
+export type ViewRanges = Array<[number, number]>;
+
+/** A session edit (the file on disk is never modified). Positions refer to
+ *  the view `tableView` last built for this table. */
+export type TableEditOp =
+  | { kind: "deleteRows"; ranges: ViewRanges }
+  | { kind: "clearCells"; ranges: ViewRanges; cols: number[] }
+  | { kind: "moveRows"; ranges: ViewRanges; to: number }
+  | { kind: "addIndexColumn" };
+
+export interface TableEditResult {
+  count: number;
+  columnsChanged: boolean;
+  name: string | null;
+}
+
+/** Apply a session edit; the cached view is invalidated (rebuild it). */
+export function tableEdit(path: string, hdu: number, op: TableEditOp): Promise<TableEditResult> {
+  return invoke<TableEditResult>("table_edit", { path, hdu, op });
+}
+
+/** Undo the table's last session edit. */
+export function tableUndo(path: string, hdu: number): Promise<{ undone: boolean; columnsChanged: boolean }> {
+  return invoke<{ undone: boolean; columnsChanged: boolean }>("table_undo", { path, hdu });
+}
+
 /** Whole numeric columns as f64 arrays (native row order; NaN for blank /
  *  non-numeric). Used to bulk-project catalog RA/Dec onto an image frame. */
 export function tableColumnsF64(

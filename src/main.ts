@@ -706,7 +706,7 @@ async function ensureTable(frame: Frame): Promise<void> {
   const key = `${frame.file.path}#${tblHdu}`;
   if (tableLoadedFor !== key) {
     tableLoadedFor = key;
-    await tableView.load(frame.file.path, tblHdu, frame.file.hdus[tblHdu]?.nrows ?? 0);
+    await tableView.load(frame.file.path, tblHdu);
   }
   if (frame === activeFrame()) {
     tableView.refresh();
@@ -2210,19 +2210,20 @@ async function exportActiveTable(format: "fits" | "csv"): Promise<void> {
     format === "fits" ? await pickFitsSavePath(`${stem}.fits`) : await pickCsvSavePath(`${stem}.csv`);
   if (!out) return;
   readout.textContent = "exporting…";
-  const shown = tableView?.shown();
-  const isShown = shown?.path === frame.file.path && shown.hdu === tblHdu;
   const useView = exportOpts.useView;
-  const visible = exportOpts.visibleCols && isShown ? (tableView?.visibleColumns() ?? null) : null;
+  // Visible columns in on-screen order, or every column not deleted (null =
+  // this table was never laid out: all columns). Session edits — deleted
+  // rows, row order, cleared cells, index columns — are always written.
+  const cols = tableView?.exportColumns(frame.file.path, tblHdu, exportOpts.visibleCols) ?? null;
   try {
     let n: number;
     if (format === "fits") {
-      n = await exportTable(frame.file.path, tblHdu, out, useView, visible);
+      n = await exportTable(frame.file.path, tblHdu, out, useView, cols);
     } else {
       const all = (await tableColumns(frame.file.path, tblHdu)).map((c) => c.index);
-      n = await exportTableCsv(frame.file.path, tblHdu, out, visible ?? all, useView);
+      n = await exportTableCsv(frame.file.path, tblHdu, out, cols ?? all, useView);
     }
-    const ncol = visible?.length;
+    const ncol = cols?.length;
     readout.textContent =
       `exported ${n.toLocaleString()} rows${ncol !== undefined ? ` × ${ncol} columns` : " (all columns)"} → ${out}`;
   } catch (err) {
@@ -3011,6 +3012,9 @@ function buildUi(): void {
     if (e.key === "Escape") {
       if (pinnedFrame && pinnedFrame !== activeFrame()) pinnedFrame.viewer?.escape();
       activeFrame()?.viewer?.escape();
+      // The table's Esc (clear selection / previous sort) also works with
+      // focus on a toolbar control, e.g. right after pressing Filter.
+      if (must<HTMLElement>("table-pane").style.display !== "none") tableView?.escape();
     }
     if ((e.key === "Delete" || e.key === "Backspace") && !typing) {
       e.preventDefault();

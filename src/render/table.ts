@@ -1,7 +1,6 @@
 // Virtualized table viewer (M4 + issue #2 polish), spreadsheet-style:
-// - a two-part row gutter on the left: "#" = position in the current view
-//   (1-based, like Sheets) and "row" = the native FITS row (0-based, like
-//   astropy/numpy indexing);
+// - a row-number gutter on the left: position in the current view, 0-based
+//   (a stable per-row ID is a generated INDEX column — right-click a header);
 // - header rows: column names (click selects the column, drag reorders, the
 //   right edge resizes, the ▲▼ control sorts), units (only when any column has
 //   one), and a per-column filter row (ANDed);
@@ -10,6 +9,11 @@
 //   header for whole columns, a header-row label for that row (names /
 //   units), ⌘A for everything. ⌘C copies; whole rows/columns include the
 //   column names, cell blocks don't (⇧⌘C adds them);
+// - session edits (never written to the file; Export saves them): ⌫ clears
+//   the selected cells, ⌘X cuts, ⌘⌫ / right-click delete rows or columns,
+//   dragging selected row numbers moves rows, right-click → index column;
+//   ⌘Z undoes. Row edits live in the backend (`table_edit`) so sort, filter
+//   and export all see them; column deletion is a layout change here;
 // - an optional sky-region filter (coordinate search → Filter): rows inside a
 //   circle/box, nearest first until the user picks a column sort.
 //
@@ -20,12 +24,15 @@
 
 import {
   tableColumns,
+  tableEdit,
   tableRows,
+  tableUndo,
   tableView,
   tableViewPos,
   type TableCell,
   type TableColumn,
   type TableCone,
+  type TableEditOp,
   type TableFilter,
   type TableSort,
 } from "../api";
@@ -37,6 +44,7 @@ const MIN_COL_W = 40;
 const DRAG_THRESHOLD = 4; // px before a header press becomes a reorder drag
 const MAX_COPY_ROWS = 100_000;
 const FLASH_MS = 700;
+const MAX_UNDO = 100;
 
 /** A coordinate filter plus how to describe it in the table bar. */
 export interface ConeFilter extends TableCone {
@@ -54,7 +62,17 @@ interface TableState {
   /** The column sort in effect before a cone filter switched to distance
    *  order — restored by "previous sort", Esc, or removing the filter. */
   sortBeforeCone: TableSort | null;
+  /** Deleted columns (gone from the view, the column list and exports). */
+  deleted: Set<number>;
+  /** Undo stack, newest last: row/cell edits live in the backend (undo =
+   *  `tableUndo`), column deletes are restored here. */
+  undo: UndoEntry[];
 }
+
+type UndoEntry =
+  /** A backend edit; `sort` = the sort a row move baked in (restored too). */
+  | { kind: "backend"; sort?: { sort: TableSort | null; before: TableSort | null } }
+  | { kind: "delcols"; cols: number[] };
 
 /** View positions as inclusive, disjoint, sorted [lo, hi] ranges. */
 type Ranges = Array<[number, number]>;
@@ -88,6 +106,8 @@ export class TableView {
   private readonly clearBtn: HTMLButtonElement;
   private readonly coneChip: HTMLElement;
   private readonly colsMenu: HTMLElement;
+  private readonly ctxMenu: HTMLElement;
+  private readonly rowDropMark: HTMLElement;
 
   private path = "";
   private hdu = 0;
@@ -96,10 +116,8 @@ export class TableView {
   private readonly saved = new Map<string, TableState>();
   private readonly pendingHidden = new Map<string, Set<number>>();
   private nrows = 0;
-  /** Rows in the whole table (sizes the native "row" gutter column). */
-  private totalRows = 0;
   private message = "";
-  private gutterW = [40, 48]; // "#" and "row" widths, px
+  private gutterW = 40; // row-number gutter width, px
 
   private sel: Sel = { kind: "none" };
   /** Active cell (keyboard cursor + shift-click anchor), view row + slot. */
@@ -157,7 +175,9 @@ export class TableView {
     this.status.title =
       "Click a cell; shift-click or shift-arrows select a block. Click a row number for whole rows (shift extends, ⌘ toggles), " +
       "a column header for whole columns, the name/unit labels for that header row, ⌘A for everything.\n" +
-      "⌘C copies (whole rows/columns include column names; ⇧⌘C adds them to a cell block). Esc clears the selection.";
+      "⌘C copies (whole rows/columns include column names; ⇧⌘C adds them to a cell block). Esc clears the selection.\n" +
+      "Edits (this session only — Export saves them): ⌫ clears cells, ⌘X cuts, ⌘⌫ deletes rows/columns, " +
+      "drag selected row numbers to move rows, right-click for more. ⌘Z undoes.";
     const colsWrap = document.createElement("div");
     colsWrap.className = "table-cols-wrap";
     colsWrap.append(colsBtn, this.colsMenu);
@@ -189,14 +209,52 @@ export class TableView {
     this.sizer.className = "table-sizer";
     this.body = document.createElement("div");
     this.body.className = "table-body";
-    this.sizer.append(this.body);
+    this.rowDropMark = document.createElement("div");
+    this.rowDropMark.className = "table-row-drop-mark";
+    this.rowDropMark.style.display = "none";
+    this.sizer.append(this.body, this.rowDropMark);
     this.inner.append(this.headerRow, this.sizer);
     this.scroll.append(this.inner);
     this.scroll.addEventListener("scroll", () => this.queueRender());
     this.scroll.addEventListener("keydown", (e) => this.onKey(e));
+    this.scroll.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    this.ctxMenu = document.createElement("div");
+    this.ctxMenu.className = "menu table-ctx-menu";
+    this.ctxMenu.style.display = "none";
+    document.body.append(this.ctxMenu);
+    document.addEventListener("pointerdown", (e) => {
+      if (!this.ctxMenu.contains(e.target as Node)) this.hideContextMenu();
+    });
+    this.scroll.addEventListener("scroll", () => this.hideContextMenu());
+    window.addEventListener("blur", () => this.hideContextMenu());
 
     this.root.append(bar, this.scroll);
     container.append(this.root);
+  }
+
+  /** Esc for the table (wired app-wide, so it works with focus on a toolbar
+   *  button too): close a menu, else clear the selection, else return to the
+   *  sort in effect before a coordinate filter. True if it did something. */
+  escape(): boolean {
+    if (this.ctxMenu.style.display !== "none") {
+      this.hideContextMenu();
+      return true;
+    }
+    if (this.sel.kind !== "none") {
+      this.clearSelection();
+      return true;
+    }
+    return this.restoreSortBeforeCone();
+  }
+
+  /** Columns an export should write, in on-screen order: the visible ones,
+   *  or (`visibleOnly` false) every column not deleted, hidden ones
+   *  included. Null when this table has no layout yet (= all columns). */
+  exportColumns(path: string, hdu: number, visibleOnly: boolean): number[] | null {
+    const st = this.saved.get(`${path}#${hdu}`);
+    if (!st) return null;
+    return st.order.filter((c) => !st.deleted.has(c) && !(visibleOnly && st.hidden.has(c)));
   }
 
   /** Repaint the visible window — call after the pane becomes visible, since
@@ -213,7 +271,7 @@ export class TableView {
 
   /** Visible column indices in display order. */
   visibleColumns(): number[] {
-    return this.st.order.filter((c) => !this.st.hidden.has(c));
+    return this.st.order.filter((c) => !this.st.hidden.has(c) && !this.st.deleted.has(c));
   }
 
   /** The table currently shown (`path`, `hdu`), or null before any load. */
@@ -276,12 +334,11 @@ export class TableView {
     this.clearSelection();
   }
 
-  /** Load a table HDU (columns + first window), restoring its saved layout.
-   *  `totalRows` is the HDU's row count (for sizing the row-number gutter). */
-  async load(path: string, hdu: number, totalRows = 0): Promise<void> {
+  /** Load a table HDU (columns + first window), restoring its saved layout. */
+  async load(path: string, hdu: number): Promise<void> {
     this.path = path;
     this.hdu = hdu;
-    this.totalRows = totalRows;
+    this.hideContextMenu();
     this.columns = await tableColumns(path, hdu);
     const key = `${path}#${hdu}`;
     let st = this.saved.get(key);
@@ -310,8 +367,10 @@ export class TableView {
     return out;
   }
 
-  /** (Re)build the backend view for the current sort/filters, then repaint. */
-  private async rebuildView(): Promise<void> {
+  /** (Re)build the backend view for the current sort/filters, then repaint.
+   *  `keepPlace` (after an edit) keeps the scroll position and status
+   *  message; otherwise the view starts at the top. */
+  private async rebuildView(keepPlace = false): Promise<void> {
     this.generation++;
     const gen = this.generation;
     this.chunks.clear();
@@ -319,7 +378,7 @@ export class TableView {
     // View order changed → old positions are meaningless.
     this.sel = { kind: "none" };
     this.cur = null;
-    this.message = "";
+    if (!keepPlace) this.message = "";
     const filters = this.activeFilters();
     this.clearBtn.style.display = filters.length > 0 ? "" : "none";
     this.updateConeChip();
@@ -351,7 +410,7 @@ export class TableView {
     this.sizeGutter();
     this.sizer.style.height = `${nrows * ROW_H}px`;
     this.updateStatus();
-    this.scroll.scrollTop = 0;
+    if (!keepPlace) this.scroll.scrollTop = 0;
     this.render();
   }
 
@@ -445,22 +504,17 @@ export class TableView {
   // ---- header ---------------------------------------------------------------
 
   private gutterTotal(): number {
-    return this.gutterW[0] + this.gutterW[1];
+    return this.gutterW;
   }
 
-  /** Fit the gutter to the widest row numbers. */
+  /** Fit the gutter to the widest row number. */
   private sizeGutter(): void {
-    const digits = (n: number): number => String(Math.max(1, n)).length;
-    const w0 = Math.max(34, digits(this.nrows) * 7.5 + 14);
-    const w1 = Math.max(40, digits(this.nativeRowCount()) * 7.5 + 14);
-    if (w0 !== this.gutterW[0] || w1 !== this.gutterW[1]) {
-      this.gutterW = [w0, w1];
+    const digits = String(Math.max(0, this.nrows - 1)).length;
+    const w = Math.max(34, digits * 7.5 + 14);
+    if (w !== this.gutterW) {
+      this.gutterW = w;
       this.buildHeader();
     }
-  }
-
-  private nativeRowCount(): number {
-    return Math.max(this.nrows, this.totalRows);
   }
 
   private totalWidth(): number {
@@ -502,22 +556,14 @@ export class TableView {
     const hasUnits = vis.some((c) => this.columns[c].unit);
     this.unitsRow.style.display = hasUnits ? "" : "none";
 
-    // Names-row gutter carries the gutter's own column titles.
-    const ng = document.createElement("div");
-    ng.className = "tg tg-head tg-split clickable";
-    ng.style.width = `${this.gutterTotal()}px`;
-    const n0 = document.createElement("span");
-    n0.style.width = `${this.gutterW[0]}px`;
-    n0.textContent = "#";
-    const n1 = document.createElement("span");
-    n1.style.width = `${this.gutterW[1]}px`;
-    n1.textContent = "row";
-    ng.append(n0, n1);
-    ng.title =
-      "# = position in the current view (1-based); row = row in the FITS file (0-based, as in astropy).\n" +
-      "Click to select the column names (⌘C copies them).";
-    ng.addEventListener("click", () => this.selectHeaderRow("name"));
-    this.namesRow.append(ng);
+    this.namesRow.append(
+      this.headerGutter(
+        "#",
+        "Row numbers: position in the current view (0-based). For a per-row ID that follows sorting, " +
+          "right-click a column header → Insert index column.\nClick to select the column names (⌘C copies them).",
+        () => this.selectHeaderRow("name"),
+      ),
+    );
     this.unitsRow.append(this.headerGutter("unit", "Click to select the units row (⌘C copies it)", () => this.selectHeaderRow("unit")));
     this.filterRow.append(this.headerGutter("filter", "Per-column filters, all applied together", null));
 
@@ -560,6 +606,7 @@ export class TableView {
       grip.title = "Drag to resize, double-click to reset";
       cell.append(grip);
       cell.addEventListener("pointerdown", (e) => this.onHeaderPointerDown(e, ci, slot, cell));
+      cell.addEventListener("contextmenu", (e) => this.onHeaderContext(e, slot));
       grip.addEventListener("pointerdown", (e) => this.onResizePointerDown(e, ci, cell));
       grip.addEventListener("dblclick", (e) => {
         e.stopPropagation();
@@ -759,7 +806,9 @@ export class TableView {
 
     const matching = (): number[] => {
       const q = search.value.trim().toLowerCase();
-      return this.st.order.filter((c) => !q || this.columns[c].name.toLowerCase().includes(q));
+      return this.st.order.filter(
+        (c) => !this.st.deleted.has(c) && (!q || this.columns[c].name.toLowerCase().includes(q)),
+      );
     };
     const fill = (): void => {
       list.replaceChildren();
@@ -870,10 +919,6 @@ export class TableView {
     return this.chunks.get(Math.floor(r / CHUNK))?.rows[r % CHUNK];
   }
 
-  private rowNative(r: number): number | undefined {
-    return this.chunks.get(Math.floor(r / CHUNK))?.index[r % CHUNK];
-  }
-
   /** Is (view row, slot) inside the selection? */
   private cellSelected(r: number, slot: number): boolean {
     const s = this.sel;
@@ -911,17 +956,14 @@ export class TableView {
     const g = document.createElement("div");
     g.className = "tg";
     if (this.rowTouched(r)) g.classList.add("gsel");
+    if (this.sel.kind === "rows" && inRanges(this.sel.ranges, r)) {
+      g.classList.add("gdrag");
+      g.title = "Drag to move the selected rows";
+    }
     g.style.width = `${this.gutterTotal()}px`;
-    const g0 = document.createElement("span");
-    g0.style.width = `${this.gutterW[0]}px`;
-    g0.textContent = String(r + 1);
-    const g1 = document.createElement("span");
-    g1.className = "native";
-    g1.style.width = `${this.gutterW[1]}px`;
-    const native = this.rowNative(r);
-    g1.textContent = native === undefined ? "" : String(native);
-    g.append(g0, g1);
+    g.textContent = String(r);
     g.addEventListener("mousedown", (e) => this.onGutterDown(e, r));
+    g.addEventListener("contextmenu", (e) => this.onBodyContext(e, r, null));
     row.append(g);
 
     vis.forEach((ci, slot) => {
@@ -940,6 +982,7 @@ export class TableView {
         cell.classList.add("loading");
       }
       cell.addEventListener("mousedown", (e) => this.onCellDown(e, r, slot));
+      cell.addEventListener("contextmenu", (e) => this.onBodyContext(e, r, slot));
       row.append(cell);
     });
     return row;
@@ -947,8 +990,10 @@ export class TableView {
 
   // ---- selection ------------------------------------------------------------
 
-  private afterSelect(): void {
-    this.message = "";
+  /** Repaint after a selection change. Clears the status message unless
+   *  `keepMessage` (a selection set right after an edit keeps its report). */
+  private afterSelect(keepMessage = false): void {
+    if (!keepMessage) this.message = "";
     this.paintHeaderSelection();
     this.updateStatus();
     this.render();
@@ -990,6 +1035,11 @@ export class TableView {
     e.preventDefault();
     this.scroll.focus({ preventScroll: true });
     const ranges = this.sel.kind === "rows" ? this.sel.ranges : [];
+    // Press on an already-selected row number: drag the selection to move it.
+    if (!e.shiftKey && !e.metaKey && !e.ctrlKey && inRanges(ranges, r)) {
+      this.startRowDrag(e, r, ranges);
+      return;
+    }
     if (e.shiftKey && this.anchorRow >= 0) {
       this.sel = { kind: "rows", ranges: [[Math.min(this.anchorRow, r), Math.max(this.anchorRow, r)]] };
     } else if (e.metaKey || e.ctrlKey) {
@@ -1032,11 +1082,33 @@ export class TableView {
   }
 
   private onKey(e: KeyboardEvent): void {
+    // Typing in a filter box: its keys (⌫, ⌘A, ⌘C…) are the input's own.
+    if (e.target instanceof HTMLInputElement) return;
     const mod = e.metaKey || e.ctrlKey;
     const key = e.key;
-    if (mod && key.toLowerCase() === "c") {
+    // Keys handled here don't also reach the app-wide shortcuts (region
+    // delete/undo on the image, Esc there).
+    const handled = (): void => {
       e.preventDefault();
+      e.stopPropagation();
+    };
+    if (mod && key.toLowerCase() === "c") {
+      handled();
       void this.copySelection(e.shiftKey);
+    } else if (mod && key.toLowerCase() === "x") {
+      handled();
+      void this.cutCells();
+    } else if (mod && key.toLowerCase() === "z") {
+      handled();
+      if (!e.shiftKey) void this.undo();
+    } else if (key === "Delete" || key === "Backspace") {
+      handled();
+      if (mod) {
+        if (this.sel.kind === "cols") this.deleteColumns(this.selColumns());
+        else void this.deleteRows();
+      } else {
+        void this.clearCells();
+      }
     } else if (mod && key.toLowerCase() === "a") {
       e.preventDefault();
       if (this.nrows > 0) {
@@ -1044,8 +1116,8 @@ export class TableView {
         this.afterSelect();
       }
     } else if (key === "Escape") {
-      if (this.sel.kind !== "none") this.clearSelection();
-      else this.restoreSortBeforeCone();
+      handled();
+      this.escape();
     } else if (key.startsWith("Arrow") && !mod && this.nrows > 0) {
       e.preventDefault();
       const nvis = this.visibleColumns().length;
@@ -1083,9 +1155,400 @@ export class TableView {
     }
   }
 
+  // ---- edits (session-only; Export writes them) ----------------------------
+
+  /** The selection as view-row ranges (null when no rows are involved). */
+  private selRowRanges(): Ranges | null {
+    const s = this.sel;
+    switch (s.kind) {
+      case "cells":
+        return [[s.r0, s.r1]];
+      case "rows":
+        return s.ranges;
+      case "cols":
+      case "all":
+        return this.nrows > 0 ? [[0, this.nrows - 1]] : null;
+      default:
+        return null;
+    }
+  }
+
+  /** The selection's columns (indices, display order). */
+  private selColumns(): number[] {
+    const s = this.sel;
+    const vis = this.visibleColumns();
+    if (s.kind === "cells" || s.kind === "cols") return vis.slice(s.c0, s.c1 + 1);
+    if (s.kind === "rows" || s.kind === "all") return vis;
+    return [];
+  }
+
+  /** Send one row/cell edit to the backend, rebuild the view in place, and
+   *  record it for ⌘Z. False on failure (reported in the status bar). */
+  private async applyEdit(op: TableEditOp, done: (n: number) => string): Promise<boolean> {
+    try {
+      const res = await tableEdit(this.path, this.hdu, op);
+      this.pushUndo({ kind: "backend" });
+      if (res.columnsChanged) await this.reloadColumns(null);
+      await this.rebuildView(true);
+      this.flash(`${done(res.count)} · ⌘Z undoes`);
+      return true;
+    } catch (err) {
+      this.flash(`edit failed: ${String(err)}`);
+      return false;
+    }
+  }
+
+  private pushUndo(e: UndoEntry): void {
+    this.st.undo.push(e);
+    if (this.st.undo.length > MAX_UNDO) this.st.undo.shift();
+  }
+
+  /** ⌫ / Clear contents: the selected cells become blank (undefined). */
+  private async clearCells(): Promise<void> {
+    const ranges = this.selRowRanges();
+    const cols = this.selColumns();
+    if (!ranges || cols.length === 0) return this.flash("select cells to clear");
+    const keep = this.saveSelection();
+    if (await this.applyEdit({ kind: "clearCells", ranges, cols }, (n) => `cleared ${n.toLocaleString()} cell${n === 1 ? "" : "s"}`)) {
+      this.restoreSelection(keep);
+    }
+  }
+
+  /** ⌘X: copy, then clear. */
+  private async cutCells(): Promise<void> {
+    if (await this.copySelection(false)) await this.clearCells();
+  }
+
+  /** Delete the selected rows (a cell block deletes the rows it spans). */
+  private async deleteRows(): Promise<void> {
+    const ranges = this.selRowRanges();
+    if (!ranges) return this.flash("select rows to delete");
+    const first = ranges[0][0];
+    await this.applyEdit({ kind: "deleteRows", ranges }, (n) => `deleted ${n.toLocaleString()} row${n === 1 ? "" : "s"}`);
+    if (this.nrows > 0) {
+      const r = Math.min(first, this.nrows - 1);
+      this.sel = { kind: "rows", ranges: [[r, r]] };
+      this.anchorRow = r;
+      this.afterSelect(true);
+    }
+  }
+
+  /** Delete the selected columns (layout: they leave the view, the column
+   *  list and exports; ⌘Z restores them). */
+  private deleteColumns(cols: number[]): void {
+    const vis = this.visibleColumns();
+    if (cols.length === 0) return this.flash("select columns to delete");
+    if (cols.length >= vis.length) return this.flash("can't delete every visible column");
+    let rebuild = false;
+    for (const c of cols) {
+      this.st.deleted.add(c);
+      if (this.st.filters.delete(c)) rebuild = true;
+      if (this.st.sort?.col === c) {
+        this.st.sort = null;
+        rebuild = true;
+      }
+    }
+    this.pushUndo({ kind: "delcols", cols });
+    this.sel = { kind: "none" };
+    this.cur = null;
+    this.buildHeader();
+    if (rebuild) void this.rebuildView(true);
+    else this.render();
+    const names = cols.map((c) => this.columns[c].name);
+    this.flash(`deleted column${cols.length === 1 ? "" : "s"} ${names.slice(0, 3).join(", ")}${names.length > 3 ? "…" : ""} · ⌘Z undoes`);
+  }
+
+  /** Append a generated INDEX column (native row index) and show it just
+   *  left of display slot `beforeSlot` (or first). */
+  private async insertIndexColumn(beforeSlot: number | null): Promise<void> {
+    const vis = this.visibleColumns();
+    const before = beforeSlot === null ? (vis[0] ?? null) : (vis[beforeSlot] ?? null);
+    try {
+      const res = await tableEdit(this.path, this.hdu, { kind: "addIndexColumn" });
+      this.pushUndo({ kind: "backend" });
+      await this.reloadColumns(before);
+      await this.rebuildView(true);
+      this.flash(`added ${res.name ?? "INDEX"} (each row's index in the file — it follows the row) · ⌘Z undoes`);
+    } catch (err) {
+      this.flash(`edit failed: ${String(err)}`);
+    }
+  }
+
+  /** ⌘Z: undo the last edit on this table. */
+  private async undo(): Promise<void> {
+    const e = this.st.undo.pop();
+    if (!e) return this.flash("nothing to undo");
+    if (e.kind === "delcols") {
+      for (const c of e.cols) this.st.deleted.delete(c);
+      this.sel = { kind: "none" };
+      this.buildHeader();
+      this.render();
+      return this.flash(`restored ${e.cols.length} column${e.cols.length === 1 ? "" : "s"}`);
+    }
+    if (e.sort) {
+      this.st.sort = e.sort.sort;
+      this.st.sortBeforeCone = e.sort.before;
+      this.buildHeader();
+    }
+    try {
+      const res = await tableUndo(this.path, this.hdu);
+      if (res.columnsChanged) await this.reloadColumns(null);
+      await this.rebuildView(true);
+      this.flash(res.undone ? "undone" : "nothing to undo");
+    } catch (err) {
+      this.flash(`undo failed: ${String(err)}`);
+    }
+  }
+
+  /** Re-fetch the column list after the backend added/removed generated
+   *  columns, and fit the layout to it: new columns go just before column
+   *  `before` (or at the end); vanished ones leave every list. */
+  private async reloadColumns(before: number | null): Promise<void> {
+    this.columns = await tableColumns(this.path, this.hdu);
+    const n = this.columns.length;
+    const st = this.st;
+    st.order = st.order.filter((c) => c < n);
+    for (const set of [st.hidden, st.deleted]) for (const c of [...set]) if (c >= n) set.delete(c);
+    for (const c of [...st.filters.keys()]) if (c >= n) st.filters.delete(c);
+    if (st.sort && st.sort.col >= n) st.sort = null;
+    for (let c = st.widths.length; c < n; c++) {
+      st.widths.push(columnWidth(this.columns[c]));
+      const at = before === null ? -1 : st.order.indexOf(before);
+      if (at < 0) st.order.push(c);
+      else st.order.splice(at, 0, c);
+    }
+    st.widths.length = n;
+    this.buildHeader();
+  }
+
+  private saveSelection(): { sel: Sel; cur: { row: number; slot: number } | null } {
+    return { sel: this.sel, cur: this.cur };
+  }
+
+  private restoreSelection(s: { sel: Sel; cur: { row: number; slot: number } | null }): void {
+    this.sel = s.sel;
+    this.cur = s.cur;
+    this.afterSelect(true);
+  }
+
+  // ---- context menu ---------------------------------------------------------
+
+  private hideContextMenu(): void {
+    this.ctxMenu.style.display = "none";
+  }
+
+  private showContextMenu(e: MouseEvent, items: Array<[string, string, () => void] | null>): void {
+    e.preventDefault();
+    e.stopPropagation();
+    this.ctxMenu.replaceChildren();
+    for (const it of items) {
+      if (it === null) {
+        const sep = document.createElement("div");
+        sep.className = "menu-sep";
+        this.ctxMenu.append(sep);
+        continue;
+      }
+      const [label, hint, run] = it;
+      const b = document.createElement("button");
+      b.className = "menu-item";
+      const l = document.createElement("span");
+      l.textContent = label;
+      b.append(l);
+      if (hint) {
+        const h = document.createElement("span");
+        h.className = "menu-hint";
+        h.textContent = hint;
+        b.append(h);
+      }
+      b.addEventListener("click", () => {
+        this.hideContextMenu();
+        this.scroll.focus({ preventScroll: true });
+        run();
+      });
+      this.ctxMenu.append(b);
+    }
+    this.ctxMenu.style.display = "";
+    // Keep the menu on screen.
+    const { width, height } = this.ctxMenu.getBoundingClientRect();
+    const x = Math.min(e.clientX, window.innerWidth - width - 4);
+    const y = Math.min(e.clientY, window.innerHeight - height - 4);
+    this.ctxMenu.style.left = `${Math.max(4, x)}px`;
+    this.ctxMenu.style.top = `${Math.max(4, y)}px`;
+  }
+
+  /** Right-click a column header: select it (unless it's already in a
+   *  column selection), then offer column actions. */
+  private onHeaderContext(e: MouseEvent, slot: number): void {
+    this.scroll.focus({ preventScroll: true });
+    const s = this.sel;
+    const inSel = (s.kind === "cols" && slot >= s.c0 && slot <= s.c1) || s.kind === "all";
+    if (!inSel) this.selectColumn(slot, false);
+    const cols = this.selColumns();
+    const ci = this.visibleColumns()[slot];
+    const c = this.columns[ci];
+    const n = cols.length;
+    const plural = n === 1 ? "column" : `${n} columns`;
+    const items: Array<[string, string, () => void] | null> = [];
+    if (c.sortable) {
+      items.push([`Sort ${c.name} ascending`, "", () => this.setSort({ col: ci, desc: false })]);
+      items.push([`Sort ${c.name} descending`, "", () => this.setSort({ col: ci, desc: true })]);
+      if (this.st.sort) items.push(["Clear sort", "", () => this.setSort(null)]);
+      items.push(null);
+    }
+    items.push([`Copy ${plural}`, "⌘C", () => void this.copySelection(false)]);
+    items.push([`Clear ${plural}`, "⌫", () => void this.clearCells()]);
+    items.push(null);
+    items.push([`Hide ${plural}`, "", () => this.setHidden(cols, true)]);
+    items.push([`Delete ${plural}`, "⌘⌫", () => this.deleteColumns(cols)]);
+    items.push(null);
+    items.push(["Insert index column", "", () => void this.insertIndexColumn(slot)]);
+    this.showContextMenu(e, items);
+  }
+
+  /** Right-click a cell (`slot`) or row number (`slot` null): keep a
+   *  selection that contains it, else select it; then offer edits. */
+  private onBodyContext(e: MouseEvent, r: number, slot: number | null): void {
+    this.scroll.focus({ preventScroll: true });
+    const inSel = slot === null ? this.rowTouched(r) && this.sel.kind !== "cols" : this.cellSelected(r, slot);
+    if (!inSel) {
+      if (slot === null) {
+        this.sel = { kind: "rows", ranges: [[r, r]] };
+        this.anchorRow = r;
+      } else {
+        this.cur = { row: r, slot };
+        this.sel = { kind: "cells", r0: r, r1: r, c0: slot, c1: slot };
+      }
+      this.afterSelect();
+    }
+    const ranges = this.selRowRanges() ?? [];
+    const nr = countRanges(ranges);
+    const rowsLabel = nr === 1 ? "row" : `${nr.toLocaleString()} rows`;
+    const cols = this.sel.kind === "cells" ? this.selColumns() : [];
+    const items: Array<[string, string, () => void] | null> = [
+      ["Copy", "⌘C", () => void this.copySelection(false)],
+      ["Cut", "⌘X", () => void this.cutCells()],
+      ["Clear contents", "⌫", () => void this.clearCells()],
+      null,
+      [`Delete ${rowsLabel}`, "⌘⌫", () => void this.deleteRows()],
+    ];
+    if (cols.length > 0) {
+      items.push([`Delete ${cols.length === 1 ? "column" : `${cols.length} columns`}`, "", () => this.deleteColumns(cols)]);
+    }
+    items.push(null);
+    items.push(["Insert index column", "", () => void this.insertIndexColumn(slot)]);
+    this.showContextMenu(e, items);
+  }
+
+  private setSort(sort: TableSort | null): void {
+    this.st.sort = sort;
+    this.buildHeader();
+    void this.rebuildView();
+  }
+
+  // ---- row drag (move rows) -------------------------------------------------
+
+  /** Drag the selected rows (pressed on one of their row numbers) to a new
+   *  position. A plain click without movement selects just that row. */
+  private startRowDrag(e: MouseEvent, r: number, ranges: Ranges): void {
+    const startY = e.clientY;
+    let dragging = false;
+    let to = -1;
+    let lastY = e.clientY;
+    let raf = 0;
+
+    const dropAt = (clientY: number): number => {
+      const y = clientY - this.body.getBoundingClientRect().top;
+      return Math.max(0, Math.min(this.nrows, Math.round(y / ROW_H)));
+    };
+    const showMark = (): void => {
+      to = dropAt(lastY);
+      this.rowDropMark.style.top = `${to * ROW_H - 1}px`;
+      this.rowDropMark.style.display = "";
+    };
+    // Auto-scroll while the pointer is near the top/bottom edge.
+    const tick = (): void => {
+      raf = 0;
+      if (!dragging) return;
+      const rect = this.scroll.getBoundingClientRect();
+      const top = rect.top + this.headerRow.offsetHeight;
+      const edge = 28;
+      let dy = 0;
+      if (lastY < top + edge) dy = -Math.ceil((top + edge - lastY) / 3);
+      else if (lastY > rect.bottom - edge) dy = Math.ceil((lastY - rect.bottom + edge) / 3);
+      if (dy !== 0) {
+        this.scroll.scrollTop += dy;
+        showMark();
+        raf = requestAnimationFrame(tick);
+      }
+    };
+    const move = (ev: MouseEvent): void => {
+      lastY = ev.clientY;
+      if (!dragging && Math.abs(ev.clientY - startY) < DRAG_THRESHOLD) return;
+      if (!dragging) {
+        dragging = true;
+        this.root.classList.add("row-dragging");
+      }
+      showMark();
+      if (!raf) raf = requestAnimationFrame(tick);
+    };
+    const up = (): void => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+      if (raf) cancelAnimationFrame(raf);
+      this.root.classList.remove("row-dragging");
+      this.rowDropMark.style.display = "none";
+      if (!dragging) {
+        // A click on an already-selected row number: just that row.
+        this.sel = { kind: "rows", ranges: [[r, r]] };
+        this.anchorRow = r;
+        this.cur = { row: r, slot: this.cur?.slot ?? 0 };
+        this.afterSelect();
+        this.activate(r);
+        return;
+      }
+      void this.moveRows(ranges, to);
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  }
+
+  private async moveRows(ranges: Ranges, to: number): Promise<void> {
+    const n = countRanges(ranges);
+    // Dropping inside/next to a single moved block changes nothing.
+    if (ranges.length === 1 && to >= ranges[0][0] && to <= ranges[0][1] + 1) return;
+    const ok = await this.applyEditKeepSort({ kind: "moveRows", ranges, to }, `moved ${n.toLocaleString()} row${n === 1 ? "" : "s"}`);
+    if (!ok) return;
+    // The moved rows now sit together where they were dropped.
+    const before = ranges.reduce((a, [lo, hi]) => a + Math.max(0, Math.min(hi, to - 1) - lo + 1), 0);
+    const start = to - before;
+    this.sel = { kind: "rows", ranges: [[start, start + n - 1]] };
+    this.anchorRow = start;
+    this.afterSelect(true);
+  }
+
+  /** A row move bakes the shown order (sort / nearest-first) into the row
+   *  order, like a spreadsheet's sort: the sort indicator switches off. */
+  private async applyEditKeepSort(op: TableEditOp, msg: string): Promise<boolean> {
+    const hadSort = this.st.sort !== null;
+    try {
+      await tableEdit(this.path, this.hdu, op);
+    } catch (err) {
+      this.flash(`edit failed: ${String(err)}`);
+      return false;
+    }
+    this.pushUndo({ kind: "backend", sort: { sort: this.st.sort, before: this.st.sortBeforeCone } });
+    this.st.sort = null;
+    this.st.sortBeforeCone = null;
+    this.buildHeader();
+    await this.rebuildView(true);
+    this.flash(`${msg}${hadSort ? " (the sort is now the row order)" : ""} · ⌘Z undoes`);
+    return true;
+  }
+
   // ---- copy -------------------------------------------------------------------
 
-  private async copySelection(withHeader: boolean): Promise<void> {
+  /** Copy the selection as TSV. True if something was copied. */
+  private async copySelection(withHeader: boolean): Promise<boolean> {
     const s = this.sel;
     const vis = this.visibleColumns();
     const names = (slots: number[]): string => slots.map((k) => this.columns[vis[k]].name).join("\t");
@@ -1098,12 +1561,11 @@ export class TableView {
     switch (s.kind) {
       case "none":
         this.flash("nothing selected");
-        return;
+        return false;
       case "hdr": {
         const line =
           s.which === "name" ? names(allSlots) : allSlots.map((k) => this.columns[vis[k]].unit ?? "").join("\t");
-        await this.writeOut(line + "\n", s.which === "name" ? "copied column names" : "copied units");
-        return;
+        return this.writeOut(line + "\n", s.which === "name" ? "copied column names" : "copied units");
       }
       case "cells":
         ranges = [[s.r0, s.r1]];
@@ -1129,21 +1591,26 @@ export class TableView {
     const n = countRanges(ranges);
     if (n > MAX_COPY_ROWS) {
       this.flash(`too many rows to copy (${n.toLocaleString()} > ${MAX_COPY_ROWS.toLocaleString()}) — use Export`);
-      return;
+      return false;
     }
     // A single cell copies bare (no trailing newline), like a spreadsheet.
     if (n === 1 && slots.length === 1 && !header) {
       const cells = await this.cellsAt(ranges[0][0]);
-      if (!cells) return this.flash("copy failed: rows changed");
-      await this.writeOut(copyValue(cells[vis[slots[0]]]), `copied ${this.columns[vis[slots[0]]].name}`);
-      return;
+      if (!cells) {
+        this.flash("copy failed: rows changed");
+        return false;
+      }
+      return this.writeOut(copyValue(cells[vis[slots[0]]]), `copied ${this.columns[vis[slots[0]]].name}`);
     }
     if (n > 5000) this.flash(`copying ${n.toLocaleString()} rows…`);
     const lines: string[] = header ? [names(slots)] : [];
     for (const [lo, hi] of ranges) {
       for (let r = lo; r <= hi; r++) {
         const cells = await this.cellsAt(r);
-        if (!cells) return this.flash("copy failed: rows changed");
+        if (!cells) {
+          this.flash("copy failed: rows changed");
+          return false;
+        }
         lines.push(slots.map((k) => copyValue(cells[vis[k]]).replace(/[\t\n]/g, " ")).join("\t"));
       }
     }
@@ -1151,15 +1618,17 @@ export class TableView {
       s.kind === "cells"
         ? `${n.toLocaleString()}×${slots.length} cells`
         : `${n.toLocaleString()} row${n === 1 ? "" : "s"}${slots.length < vis.length ? ` × ${slots.length} col` : ""}`;
-    await this.writeOut(lines.join("\n") + "\n", `copied ${what}`);
+    return this.writeOut(lines.join("\n") + "\n", `copied ${what}`);
   }
 
-  private async writeOut(text: string, done: string): Promise<void> {
+  private async writeOut(text: string, done: string): Promise<boolean> {
     try {
       await writeClipboard(text);
       this.flash(done);
+      return true;
     } catch (err) {
       this.flash(`copy failed: ${String(err)}`);
+      return false;
     }
   }
 
@@ -1183,6 +1652,8 @@ function emptyState(): TableState {
     filters: new Map(),
     cone: null,
     sortBeforeCone: null,
+    deleted: new Set(),
+    undo: [],
   };
 }
 

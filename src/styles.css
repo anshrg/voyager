@@ -350,12 +350,8 @@ button:hover {
 }
 
 .control-select {
-  font: inherit;
-  color: var(--fg);
-  background: var(--bg-hover);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 3px 6px;
+  /* Flat look comes from the global `select` rule (see "flat controls"). */
+  padding: 3px 22px 3px 8px;
 }
 
 .limits-label {
@@ -1680,32 +1676,24 @@ table.cards td {
   cursor: grabbing !important;
 }
 
-/* Row-number gutter: "#" (view position) and "row" (native index). Sticky
-   on the left so it stays put while scrolling sideways. */
+/* Row-number gutter (view position, 0-based). Sticky on the left so it
+   stays put while scrolling sideways. */
 .tg {
   position: sticky;
   left: 0;
   z-index: 1;
   flex: 0 0 auto;
   display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 6px;
+  overflow: hidden;
+  white-space: nowrap;
   background: var(--bg-panel);
   border-right: 1px solid var(--border);
   color: var(--fg-dim);
   font-size: 11px;
   cursor: pointer;
-}
-
-.tg > span {
-  flex: 0 0 auto;
-  padding: 0 6px;
-  text-align: right;
-  overflow: hidden;
-  white-space: nowrap;
-}
-
-.tg > span.native {
-  border-left: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
-  opacity: 0.75;
 }
 
 .tg:hover {
@@ -1729,14 +1717,6 @@ table.cards td {
 
 .tg-head.clickable {
   cursor: pointer;
-}
-
-.tg-head.tg-split {
-  padding-right: 0;
-}
-
-.tg-head.tg-split > span {
-  padding: 4px 6px;
 }
 
 .th {
@@ -2031,4 +2011,217 @@ table.cards td {
 
 .xm-run:disabled {
   opacity: 0.5;
+}
+
+/* ---- flat native controls (#2 round 3) -------------------------------------
+   WebKit paints <select>, checkboxes, colour wells, sliders and number
+   spinners as macOS bezel controls (gradients). Draw them flat instead. */
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  font: inherit;
+  color: var(--fg);
+  background-color: var(--bg-hover);
+  background-image: linear-gradient(45deg, transparent 50%, var(--fg-dim) 50%),
+    linear-gradient(135deg, var(--fg-dim) 50%, transparent 50%);
+  background-position: calc(100% - 12px) 50%, calc(100% - 8px) 50%;
+  background-size: 4px 4px;
+  background-repeat: no-repeat;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 22px 4px 8px;
+  cursor: pointer;
+}
+
+select:hover {
+  border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
+}
+
+select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+select:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  display: inline-grid;
+  place-content: center;
+  vertical-align: middle;
+  border: 1px solid var(--fg-dim);
+  border-radius: 3px;
+  background: var(--bg);
+  cursor: pointer;
+}
+
+input[type="checkbox"]:hover {
+  border-color: var(--accent);
+}
+
+input[type="checkbox"]:checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+input[type="checkbox"]:checked::after {
+  content: "";
+  width: 7px;
+  height: 4px;
+  border: solid #0d1420;
+  border-width: 0 0 2px 2px;
+  transform: translateY(-1px) rotate(-45deg);
+}
+
+input[type="checkbox"]:indeterminate::after {
+  content: "";
+  width: 8px;
+  height: 2px;
+  background: var(--fg);
+}
+
+input[type="checkbox"]:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+input[type="checkbox"]:focus-visible,
+input[type="range"]:focus-visible,
+input[type="color"]:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+
+input[type="color"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 24px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: none;
+  cursor: pointer;
+}
+
+input[type="color"]::-webkit-color-swatch-wrapper {
+  padding: 2px;
+}
+
+input[type="color"]::-webkit-color-swatch {
+  border: none;
+  border-radius: 2px;
+}
+
+input[type="range"] {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 16px;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--border);
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border: none;
+  border-radius: 50%;
+  background: var(--fg);
+}
+
+input[type="range"]:hover::-webkit-slider-thumb {
+  background: var(--accent);
+}
+
+input[type="number"] {
+  appearance: textfield;
+  -webkit-appearance: textfield;
+}
+
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+/* No rubber-band overscroll: a hard trackpad swipe used to pull empty space
+   in beside the table's columns (and the panes). */
+html,
+body,
+* {
+  overscroll-behavior: none;
+}
+
+/* ---- table: right-click menu, row drag (#2 round 3) ---------------------- */
+.table-ctx-menu {
+  position: fixed;
+  z-index: 1000;
+  min-width: 210px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 4px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5);
+  font-size: 12px;
+}
+
+.table-ctx-menu .menu-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 4px 10px;
+  text-align: left;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  white-space: nowrap;
+}
+
+.table-ctx-menu .menu-item:hover {
+  background: color-mix(in srgb, var(--accent) 25%, transparent);
+}
+
+.menu-hint {
+  color: var(--fg-dim);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.table-row-drop-mark {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  z-index: 3;
+  background: var(--accent);
+  box-shadow: 0 0 4px var(--accent);
+  pointer-events: none;
+}
+
+.row-dragging,
+.row-dragging * {
+  cursor: grabbing !important;
+}
+
+.tg.gdrag {
+  cursor: grab;
 }
