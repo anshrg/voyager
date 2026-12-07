@@ -22,8 +22,11 @@ struct AppState {
     /// Paths received (via file association or argv) before the frontend
     /// was ready to handle them.
     pending_opens: Mutex<Vec<String>>,
-    /// Last-built table sort/filter view (see `table_view`/`table_rows`).
-    table_view: Mutex<Option<TableView>>,
+    /// Each table's last-built sort/filter view (see `table_view`/
+    /// `table_rows`), keyed by `edit_key(path, hdu)`. One per table, so
+    /// several table panes can be open side by side without rebuilding each
+    /// other's views.
+    table_views: Mutex<HashMap<String, TableView>>,
     /// Materialized-column LRU (see `table::cache`): extracting a column is
     /// a full-file scan on row-major FITS, so it must happen once per column,
     /// not on every sort/filter change. Arc so `table_view`'s blocking task
@@ -182,11 +185,10 @@ fn resolve_table(
     }
 }
 
-/// A cached table row-order permutation, keyed by the file+HDU it belongs to.
-/// `order` is `None` for the identity view (unsorted, unfiltered).
+/// A cached table row-order permutation (keyed in `AppState::table_views`
+/// by the file+HDU it belongs to). `order` is `None` for the identity view
+/// (unsorted, unfiltered).
 struct TableView {
-    path: String,
-    hdu: usize,
     order: Option<Vec<u64>>,
 }
 
@@ -778,7 +780,7 @@ async fn table_view(
         .map(|f| table::FilterSpec { col: f.col, query: f.query })
         .collect();
 
-    let path2 = path.clone();
+    let view_key = edit_key(&path, hdu);
     let cache = state.col_cache.clone();
     let edits = edits_for(&state, &path, hdu);
     let t0 = Instant::now();
@@ -831,7 +833,7 @@ async fn table_view(
         if hits.is_empty() { "none" } else { &hits },
     );
 
-    *state.table_view.lock().unwrap() = Some(TableView { path: path2, hdu, order });
+    state.table_views.lock().unwrap().insert(view_key, TableView { order });
     Ok(ViewResult { nrows })
 }
 
@@ -856,8 +858,8 @@ fn table_rows(
     let t = handle.open()?;
     let edits = edits_for(&state, &path, hdu);
     let t = table::edit::Edited::new(&t, &edits);
-    let guard = state.table_view.lock().unwrap();
-    let view = guard.as_ref().filter(|v| v.path == path && v.hdu == hdu);
+    let guard = state.table_views.lock().unwrap();
+    let view = guard.get(&edit_key(&path, hdu));
     // No view built for this table yet: its edits still decide the rows.
     let fallback = if view.is_none() { edits.order(t.nrows()) } else { None };
     let order = view.and_then(|v| v.order.as_deref()).or(fallback.as_deref());
@@ -887,8 +889,8 @@ fn table_view_pos(
     state: State<'_, AppState>,
 ) -> Result<ViewPos, String> {
     let edits = edits_for(&state, &path, hdu);
-    let guard = state.table_view.lock().unwrap();
-    let view = guard.as_ref().filter(|v| v.path == path && v.hdu == hdu);
+    let guard = state.table_views.lock().unwrap();
+    let view = guard.get(&edit_key(&path, hdu));
     let find = |order: &[u64]| order.iter().position(|&r| r == native_row).map(|p| p as u64);
     let pos = match view.map(|v| &v.order) {
         Some(None) => Some(native_row), // cached identity view
@@ -1139,11 +1141,8 @@ fn export_rows_for(state: &State<'_, AppState>, path: &str, hdu: usize, use_view
     if !use_view {
         return None;
     }
-    let guard = state.table_view.lock().unwrap();
-    guard
-        .as_ref()
-        .filter(|v| v.path == path && v.hdu == hdu)
-        .and_then(|v| v.order.clone())
+    let guard = state.table_views.lock().unwrap();
+    guard.get(&edit_key(path, hdu)).and_then(|v| v.order.clone())
 }
 
 #[derive(serde::Deserialize)]
@@ -1193,8 +1192,8 @@ fn table_edit(path: String, hdu: usize, op: EditReq, state: State<'_, AppState>)
 
     // The rows as currently shown.
     let shown: Vec<u64> = {
-        let guard = state.table_view.lock().unwrap();
-        match guard.as_ref().filter(|v| v.path == path && v.hdu == hdu) {
+        let guard = state.table_views.lock().unwrap();
+        match guard.get(&edit_key(&path, hdu)) {
             Some(TableView { order: Some(o), .. }) => o.clone(),
             _ => next.order(nrows).unwrap_or_else(|| (0..nrows).collect()),
         }
@@ -1332,10 +1331,7 @@ async fn clipboard_text() -> Result<String, String> {
 
 /// Forget the cached view of a table whose rows just changed.
 fn invalidate_view(state: &State<'_, AppState>, path: &str, hdu: usize) {
-    let mut guard = state.table_view.lock().unwrap();
-    if guard.as_ref().is_some_and(|v| v.path == path && v.hdu == hdu) {
-        *guard = None;
-    }
+    state.table_views.lock().unwrap().remove(&edit_key(path, hdu));
 }
 
 /// Export a table — real or derived, mapped through the currently cached
@@ -1495,6 +1491,7 @@ fn close_fits(path: String, state: State<'_, AppState>) {
     state.col_cache.lock().unwrap().purge_path(&path);
     let prefix = format!("{path}#");
     state.edits.lock().unwrap().retain(|k, _| !k.starts_with(&prefix));
+    state.table_views.lock().unwrap().retain(|k, _| !k.starts_with(&prefix));
 }
 
 /// Frontend calls this once on startup to collect files that arrived via
@@ -1526,25 +1523,9 @@ fn dispatch_open(app: &tauri::AppHandle, path: String) {
     let _ = app.emit("voyager://open-request", path);
 }
 
-const PREFERENCES_MENU_ID: &str = "voyager.preferences";
-
-/// Tauri's default menu (keeps Edit → copy/paste, Window, …) plus
-/// "Preferences… ⌘," in the app menu after About, as on any macOS app.
-/// The frontend opens the panel on `voyager://open-preferences`.
-fn app_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-    let menu = Menu::default(app)?;
-    let prefs = MenuItem::with_id(app, PREFERENCES_MENU_ID, "Preferences…", true, Some("CmdOrCtrl+,"))?;
-    if let Some(first) = menu.items()?.first().and_then(|m| m.as_submenu().cloned()) {
-        if cfg!(target_os = "macos") {
-            // [About, ─, Services, …] → [About, ─, Preferences…, ─, Services, …]
-            first.insert_items(&[&prefs, &PredefinedMenuItem::separator(app)?], 2)?;
-        } else {
-            first.prepend(&prefs)?;
-        }
-    }
-    Ok(menu)
-}
+// The menu bar is built by the frontend (src/appmenu.ts) with Tauri's JS
+// menu API, so its items call straight into the app; until it's installed
+// the app has Tauri's default menu.
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -1552,12 +1533,6 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
-        .menu(app_menu)
-        .on_menu_event(|app, event| {
-            if event.id() == PREFERENCES_MENU_ID {
-                let _ = app.emit("voyager://open-preferences", ());
-            }
-        })
         .invoke_handler(tauri::generate_handler![
             open_fits,
             get_header,

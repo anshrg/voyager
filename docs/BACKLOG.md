@@ -173,6 +173,27 @@ anything. Promote items into a milestone deliberately, not casually.
   style) as an option; current shader follows fitsgl (missing band adds 0,
   so edges dim instead of shifting color).
 
+## From the layout redesign (2026-12-06, branch `layout-redesign`)
+
+- **Columns / Rows inspector panels** from the prototype: show/hide and
+  reorder columns, and row selection actions, as dock panels. Skipped for v1
+  because TableView already has its own Columns menu and right-click menus;
+  revisit once the table pane settles.
+- **Drag an extension row onto a pane** (like dragging a tab): "Show here" or
+  "New pane". Today a row's click and "+" cover it.
+- **Resizable docks and panes**: drag the dock edges and the gaps between
+  panes; today the widths are fixed (right dock 292 px, left 272 px) and the
+  panes split evenly.
+- **Per-pane layout memory**: remember the open panes per session and restore
+  them on relaunch (today the app reopens files, one pane).
+- **Inspector state per pane**: a panel collapsed for images stays collapsed
+  for tables too; maybe remember collapse per pane kind.
+- **Menu shortcut hints for bare keys** (B, G, [, ]) are written into the item
+  titles because a bare-letter accelerator would fire while typing. Could use
+  a custom key-equivalent display if Tauri ever exposes one.
+- **Old STATE.md sections** describe the pre-redesign shell; prune them once
+  the redesign is verified.
+
 ## User ideas (add here as they come up)
 
 - ~~**Multi-frame (2026-07-04)**~~ **first cut DONE 2026-07-05**: multiple
