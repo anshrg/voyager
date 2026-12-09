@@ -5,6 +5,21 @@
 > history lives in `git log`. New feature ideas go to `BACKLOG.md`, durable
 > decisions with rationale to `CLAUDE.md`.
 
+## Display lock + Match Display — branch `match-display` (stacked on `layout-redesign`), user-verified 2026-12-09
+
+- **Bottom dock has two locks**: Lock pan & zoom (`lockPosition` icon; off → sky → pixel, as before) and Lock display (`lockDisplay` icon, `src/displaylock.ts`).
+- **Display lock** = DS9's scale + scale-limits + colorbar locks in one button (user request: DS9 splitting them was annoying). Click locks all three, or unlocks if all are on. ▾ or right-click opens a popover with one checkbox per part. Partial lock: dashed outline + badge (S/L/C initials).
+  - Scale = stretch + scaleMode (each image keeps its own zscale/minmax limits); Limits = [lo, hi]; Colorbar = colormap + bias/contrast.
+  - The same control sits in the Display panel's header (new optional `PanelDef.actions` in docks.ts).
+- **Menu**: Image ▸ Lock Display (all / each part) and Image ▸ Match Display (one-shot, all / each part).
+- **Semantics** (main.ts "display lock" section):
+  - Only the focused, settled view broadcasts (`mirrorDisplay`): a view's own load (`pendingLoads`) and the copies never re-broadcast, so no ping-pong.
+  - Turning a part on, and Match, copy from the focused view at once and re-run the scale mode on the others (DS9 behaviour). A stretch change under lock leaves the others' own limits alone.
+  - Scale under a Limits lock carries the limits too (`keepLockedLimits`); dst only records the mode via the new `Viewer.setScaleMode`.
+  - Newly loaded or rebuilt views adopt the locked parts from the focused view in `loadViewImage` (after `restoreSavedView`).
+  - RGB composites are excluded (own per-band display).
+- **Gates**: tsc clean, `npm run build` OK, test:ts 252/252 (9 new displaylock checks). User ran the 9-item manual checklist (3 panes): all good; icons redrawn once (move arrow vs contrast disc, small padlock top right) after "hard to tell apart".
+
 ## Layout redesign: branch `layout-redesign`, user-verified 2026-12-07, PR from hollisakins:layout-redesign to anshrg/voyager main
 
 Design: the approved prototype (claude.ai artifact UXRp4jgQdJz7bkUAstMXMZ), agreed with Ansh. `src/main.ts` was rewritten. The sections further down that describe the sidebar, frame bar, view switch (Image | Table | Header), Split, ◀ ▶ or the collapsible tool bar describe the **old shell**. Their feature semantics (regions, RGB, linking, tables) still hold; where they place controls, this section wins.
@@ -56,7 +71,7 @@ Design: the approved prototype (claude.ai artifact UXRp4jgQdJz7bkUAstMXMZ), agre
 - Drag a panel by its header to reorder it or dock it left; the chevron collapses it; Window ▸ toggles each panel; Reset Panel Layout restores the default.
 - The layout persists in localStorage `voyager.panels`; inspector on/off in `voyager.inspector`.
 
-**Bottom dock**: layout buttons, Blink, Lock (off → sky → pixel, with a badge), Go to, Fit, then messages (`say`), region info and readout.
+**Bottom dock**: layout buttons, Blink, Lock pan & zoom (off → sky → pixel, with a badge), Lock display (branch `match-display`), Go to, Fit, then messages (`say`), region info and readout.
 - **Go to** (⌘G): on an image it centres there; on a table it filters rows near the coordinate (Find).
 
 **Removed**: the sidebar, the Open… button, the view switch, Split, the frame-bar ◀ ▶, the tool bar collapse, and the Rust menu code.

@@ -54,6 +54,7 @@ import {
   type XmatchSummary,
 } from "./api";
 import { AppMenu, type AppMenuHost, type Lock, type PaneLayout } from "./appmenu";
+import { DISPLAY_PARTS, DisplayLockControl, describeLocks, toggledAll, type DisplayPart } from "./displaylock";
 import { Docks, type PanelDef } from "./docks";
 import { FrameTabs, type ExtRow, type FrameTabsHost, type Part, type TabItem } from "./frametabs";
 import { icon, iconButton, type IconName } from "./icons";
@@ -171,6 +172,11 @@ let layoutBeforeBlink: PaneLayout | null = null;
 /** Camera lock across image views: "wcs" aligns on the sky (north up),
  *  "pixel" mirrors raw pixel cameras, "none" leaves each alone. */
 let lockMode: Lock = "none";
+/** Display lock: which of scale / limits / colorbar follow the focused
+ *  image view onto every other image view (composites excluded). */
+let displayLocks = new Set<DisplayPart>();
+/** The two copies of the display-lock control (bottom dock, Display panel). */
+const displayLockControls: DisplayLockControl[] = [];
 let blinkTimer: number | undefined;
 /** Pointer tool + draw shape: shared, applied to the focused image. */
 let regionTool: RegionTool = "pan";
@@ -552,9 +558,12 @@ function makeViewer(view: ImageView): Viewer {
       if (view !== focusView()) return;
       showLimits(lo, hi);
       hist.setLimits(lo, hi);
+      mirrorDisplay(view, "limits");
     },
     onContrastBias: (bias, contrast) => {
-      if (view === focusView()) showContrastBias(bias, contrast);
+      if (view !== focusView()) return;
+      showContrastBias(bias, contrast);
+      mirrorDisplay(view, "colorbar");
     },
     onRegionPick: (desc) => {
       if (view !== focusView()) return;
@@ -604,6 +613,11 @@ async function loadViewImage(view: ImageView): Promise<void> {
     } else {
       v.setRotation(alignRotation(view));
     }
+  }
+  // Under a display lock, it adopts the locked parts of the look too.
+  if (displayLocks.size > 0) {
+    const ref = displayRef(view);
+    if (ref) await applyDisplay(ref, view, displayLocks, false);
   }
   if (view === focusView()) {
     syncDisplay();
@@ -705,6 +719,115 @@ function cycleLock(): void {
       ? "Lock off: image panes pan and zoom on their own"
       : `Lock ${lockMode === "wcs" ? "sky (WCS, north up)" : "pixel"}: image panes pan and zoom together`,
   );
+}
+
+// ---- display lock -------------------------------------------------------------
+
+/** Image views the display lock and Match act on (composites have their own
+ *  per-band display). */
+function displayViews(): ImageView[] {
+  return liveViews().filter((v) => !v.frame.composite);
+}
+
+/** The view a newly loaded `view` copies its look from: the focused image
+ *  view, else any other live one. */
+function displayRef(view: ImageView): ImageView | null {
+  const fv = focusView();
+  if (fv && fv !== view && fv.viewer && !fv.frame.composite) return fv;
+  return displayViews().find((o) => o !== view) ?? null;
+}
+
+/** Copy `parts` of src's look onto dst. `rescale` re-runs the scale mode on
+ *  dst even when it already matches (Match and turning a lock on reset dst
+ *  to the mode, as DS9 does); a stretch change under lock leaves dst's own
+ *  limits alone. With Limits copied too, dst only records the mode. */
+async function applyDisplay(src: ImageView, dst: ImageView, parts: ReadonlySet<DisplayPart>, rescale: boolean): Promise<void> {
+  const s = src.viewer;
+  const d = dst.viewer;
+  if (!s || !d || src === dst || dst.frame.composite || src.frame.composite) return;
+  if (parts.has("colorbar")) {
+    // Skip the LUT upload when unchanged (a contrast drag sends this per move).
+    if (d.getColormap() !== s.getColormap()) d.setColormap(s.getColormap());
+    const cb = s.getContrastBias();
+    d.setContrastBias(cb.bias, cb.contrast);
+  }
+  if (parts.has("scale")) {
+    d.setStretch(s.getStretch());
+    const mode = s.getScaleMode();
+    if (parts.has("limits")) d.setScaleMode(mode);
+    else if (rescale || mode !== d.getScaleMode()) await d.applyScaleMode(mode);
+  }
+  // Read src's limits now, after any await: they may have moved meanwhile.
+  if (parts.has("limits") && dst.viewer === d && src.viewer === s) d.setLimits(...s.getLimits());
+}
+
+/** The focused view changed one part of its look: copy it to every other
+ *  image view if that part is locked. Only the focused, settled view
+ *  broadcasts — a view's own load (initial zscale, restored settings) and
+ *  the copies themselves never do, so nothing ping-pongs. */
+function mirrorDisplay(src: ImageView, part: DisplayPart, rescale = false): void {
+  if (!displayLocks.has(part) || src !== focusView() || src.frame.composite || pendingLoads.has(src)) return;
+  const only = keepLockedLimits(new Set<DisplayPart>([part]));
+  for (const v of displayViews()) if (v !== src) void applyDisplay(src, v, only, rescale);
+}
+
+/** Copying Scale under a Limits lock would rescale each view to its own
+ *  limits and break that lock: carry the limits along instead (dst then only
+ *  records the mode). */
+function keepLockedLimits(parts: Set<DisplayPart>): Set<DisplayPart> {
+  if (parts.has("scale") && displayLocks.has("limits")) parts.add("limits");
+  return parts;
+}
+
+function setDisplayLocks(next: Set<DisplayPart>): void {
+  const added = new Set([...next].filter((p) => !displayLocks.has(p)));
+  displayLocks = next;
+  // Newly locked parts take the focused view's look straight away.
+  const fv = focusView();
+  if (added.size > 0 && fv?.viewer && !fv.frame.composite) {
+    const parts = keepLockedLimits(new Set(added));
+    for (const v of displayViews()) if (v !== fv) void applyDisplay(fv, v, parts, true);
+  }
+  say(
+    next.size === 0
+      ? "Display lock off: image panes keep their own scale, limits and colorbar"
+      : `Display lock: ${describeLocks(next)} follow the focused image pane`,
+  );
+  syncDock();
+  syncMenu();
+}
+
+/** A display-lock control (dock or Display panel header); syncDock keeps
+ *  every copy current. */
+function makeDisplayLock(size: "sm" | "xs"): DisplayLockControl {
+  const c = new DisplayLockControl(
+    {
+      toggleAll: () => setDisplayLocks(toggledAll(displayLocks)),
+      setPart: (part, on) => toggleDisplayLockPart(part, on),
+    },
+    { size },
+  );
+  displayLockControls.push(c);
+  return c;
+}
+
+function toggleDisplayLockPart(part: DisplayPart, on: boolean): void {
+  const next = new Set(displayLocks);
+  if (on) next.add(part);
+  else next.delete(part);
+  setDisplayLocks(next);
+}
+
+/** One-shot Match: copy `parts` of the focused view's look to every other
+ *  image view, without locking. */
+function matchDisplay(parts: readonly DisplayPart[]): void {
+  const fv = focusView();
+  if (!fv?.viewer || fv.frame.composite) return;
+  const set = new Set(parts);
+  const others = displayViews().filter((v) => v !== fv);
+  const apply = keepLockedLimits(new Set(set));
+  for (const v of others) void applyDisplay(fv, v, apply, true);
+  say(`Matched ${describeLocks(set)} on ${others.length} other image ${others.length === 1 ? "view" : "views"}`);
 }
 
 // ---- regions (per image view) -----------------------------------------------
@@ -2362,12 +2485,18 @@ function segButton(label: string, tip: string, onClick: () => void): HTMLButtonE
 
 function buildDisplayPanel(): { body: HTMLElement; parts: Pick<Ui, "colormap" | "colorbar" | "stretch" | "scaleBtns" | "limLo" | "limHi" | "cbLabel" | "cbReset" | "histBox"> } {
   const colormap = makeSelect(COLORMAPS.map((c) => c.name), (v) => {
-    focusView()?.viewer?.setColormap(v);
+    const fv = focusView();
+    fv?.viewer?.setColormap(v);
     drawColorbar(v);
+    if (fv) mirrorDisplay(fv, "colorbar");
   });
   colormap.setAttribute("aria-label", "Colormap");
   const colorbar = el("canvas", "colorbar");
-  const stretch = makeSelect(STRETCHES, (v) => focusView()?.viewer?.setStretch(v as Stretch));
+  const stretch = makeSelect(STRETCHES, (v) => {
+    const fv = focusView();
+    fv?.viewer?.setStretch(v as Stretch);
+    if (fv) mirrorDisplay(fv, "scale");
+  });
   stretch.setAttribute("aria-label", "Stretch");
   const scaleBtns = new Map<ScaleMode, HTMLButtonElement>();
   const scaleSeg = el("div", "seg");
@@ -2376,9 +2505,14 @@ function buildDisplayPanel(): { body: HTMLElement; parts: Pick<Ui, "colormap" | 
     ["minmax", "Limits from the data's minimum and maximum"],
   ] as const) {
     const b = segButton(mode, tip, () => {
-      const v = focusView()?.viewer;
-      if (!v) return;
-      void v.applyScaleMode(mode).then(syncDisplay);
+      const fv = focusView();
+      const v = fv?.viewer;
+      if (!fv || !v) return;
+      void v.applyScaleMode(mode).then(() => {
+        syncDisplay();
+        // A scale-button press resets every locked view to the mode too.
+        mirrorDisplay(fv, "scale", true);
+      });
     });
     scaleBtns.set(mode, b);
     scaleSeg.append(b);
@@ -2658,10 +2792,10 @@ function buildUi(): void {
   }
   const compareGrp = el("div", "grp");
   const blinkBtn = iconButton("blink", "Blink: cycle through the image panes (B)", () => toggleBlink());
-  const lockBtn = iconButton("lock", "", () => cycleLock());
+  const lockBtn = iconButton("lockPosition", "", () => cycleLock());
   const lockBadge = el("span", "badge");
   lockBtn.append(lockBadge);
-  compareGrp.append(blinkBtn, lockBtn);
+  compareGrp.append(blinkBtn, lockBtn, makeDisplayLock("sm").root);
   const gotoGrp = el("div", "grp");
   const goto = el("input", "field goto");
   goto.type = "text";
@@ -2759,7 +2893,7 @@ function buildUi(): void {
 
   const image = (k: Kind): boolean => k === "image" || k === "composite";
   const defs: PanelDef<Kind>[] = [
-    { id: "display", title: "Display", body: display.body, applies: (k) => k === "image" },
+    { id: "display", title: "Display", body: display.body, applies: (k) => k === "image", actions: makeDisplayLock("xs").root },
     { id: "rgb", title: "RGB composite", body: rgbBody, applies: (k) => k === "composite" },
     { id: "regions", title: "Regions", body: regionsBody, applies: image },
     { id: "selection", title: "Selected region", body: propsBox, applies: image },
@@ -3104,6 +3238,7 @@ function syncDock(): void {
   }`;
   ui.lockBtn.title = tip;
   ui.lockBtn.setAttribute("aria-label", tip);
+  for (const c of displayLockControls) c.sync(displayLocks);
   ui.fitBtn.disabled = focusView() === null;
   ui.inspectorBtn.classList.toggle("on", inspectorOn);
   const itip = `${inspectorOn ? "Hide" : "Show"} the inspector (⌥⌘0)`;
@@ -3120,6 +3255,7 @@ function syncMenu(): void {
     tabs: getPref("frameTabs"),
     inspector: inspectorOn,
     lock: lockMode,
+    displayLocks,
     tool: regionTool,
     frame: frames.length > 0,
     image: focusView() !== null,
@@ -3184,6 +3320,9 @@ const menuHost: AppMenuHost = {
   },
   blink: () => toggleBlink(),
   lock: (m) => setLock(m),
+  displayLockAll: () => setDisplayLocks(toggledAll(displayLocks)),
+  toggleDisplayLock: (part) => toggleDisplayLockPart(part, !displayLocks.has(part)),
+  matchDisplay: (parts) => matchDisplay(parts ?? DISPLAY_PARTS),
   cyclePane: (d) => cyclePane(d),
   newRgb: () => void openRgbDialog(),
   tool: (t) => setTool(t, null),

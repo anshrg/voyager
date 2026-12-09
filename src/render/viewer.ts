@@ -869,6 +869,12 @@ export class Viewer {
     this.setLimits(lim.lo, lim.hi);
   }
 
+  /** Record the scale mode without recomputing limits (the display lock
+   *  sets limits copied from another view straight after). */
+  setScaleMode(mode: ScaleMode): void {
+    this.scaleMode = mode;
+  }
+
   /** Set display limits directly (histogram handle drag). */
   setLimits(lo: number, hi: number): void {
     this.limits = [lo, hi];

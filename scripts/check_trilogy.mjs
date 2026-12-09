@@ -18,20 +18,20 @@ const out = mkdtempSync(join(tmpdir(), "voyager-ts-"));
 try {
   execFileSync(
     join(root, "node_modules/.bin/tsc"),
-    ["src/render/trilogy.ts", "src/render/wcs.ts", "src/render/warp.ts", "--outDir", out, "--module", "es2020",
+    ["src/render/trilogy.ts", "src/render/wcs.ts", "src/render/warp.ts", "src/displaylock.ts", "--outDir", out, "--module", "es2020",
      "--target", "es2020", "--moduleResolution", "node", "--strict", "--skipLibCheck"],
     { cwd: root, stdio: "inherit" },
   );
   writeFileSync(join(out, "package.json"), '{"type":"module"}');
   // Vite resolves extensionless relative imports; Node's ESM loader doesn't.
-  for (const f of readdirSync(join(out, "render"))) {
-    if (!f.endsWith(".js")) continue;
-    const p = join(out, "render", f);
+  for (const p of [...readdirSync(join(out, "render")).map((f) => join(out, "render", f)), ...readdirSync(out).map((f) => join(out, f))]) {
+    if (!p.endsWith(".js")) continue;
     writeFileSync(p, readFileSync(p, "utf8").replace(/(from\s+"\.\/[\w.-]+)(")/g, (m, a, b) => (a.endsWith(".js") ? m : `${a}.js${b}`)));
   }
   const T = await import(pathToFileURL(join(out, "render", "trilogy.js")).href);
   const { Wcs } = await import(pathToFileURL(join(out, "render", "wcs.js")).href);
   const W = await import(pathToFileURL(join(out, "render", "warp.js")).href);
+  const D = await import(pathToFileURL(join(out, "displaylock.js")).href);
   const exp = JSON.parse(readFileSync(join(root, "fixtures/rgb_expected.json"), "utf8"));
 
   let fails = 0;
@@ -171,6 +171,28 @@ try {
       fails++;
       console.error("FAIL warp: same grid should map by identity");
     }
+  }
+
+  // Display lock: the one-click toggle, the partial badge and the wording.
+  {
+    const eq = (got, want, what) => {
+      checks++;
+      if (got !== want) {
+        fails++;
+        console.error(`FAIL displaylock ${what}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+      }
+    };
+    const set = (...p) => new Set(p);
+    const str = (s) => [...s].sort().join(",");
+    eq(str(D.toggledAll(set())), "colorbar,limits,scale", "toggle none → all");
+    eq(str(D.toggledAll(set("limits"))), "colorbar,limits,scale", "toggle partial → all");
+    eq(str(D.toggledAll(set("scale", "limits", "colorbar"))), "", "toggle all → none");
+    eq(D.lockBadge(set()), "", "badge none");
+    eq(D.lockBadge(set("scale", "limits", "colorbar")), "", "badge all");
+    eq(D.lockBadge(set("colorbar", "scale")), "SC", "badge partial (fixed order)");
+    eq(D.describeLocks(set()), "off", "describe none");
+    eq(D.describeLocks(set("scale", "limits", "colorbar")), "scale, limits and colorbar", "describe all");
+    eq(D.describeLocks(set("colorbar", "scale")), "scale and colorbar", "describe partial");
   }
 
   console.log(`check_trilogy: ${checks - fails}/${checks} passed`);
