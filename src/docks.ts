@@ -20,6 +20,8 @@ export interface PanelDef<C> {
   body: HTMLElement;
   /** Whether the panel applies to the focused pane (`ctx`). */
   applies(ctx: C): boolean;
+  /** Controls shown in the header, before the chevron. */
+  actions?: HTMLElement;
 }
 
 interface Layout {
@@ -185,7 +187,9 @@ export class Docks<C> {
       this.layout.collapsed = c.includes(d.id) ? c.filter((x) => x !== d.id) : [...c, d.id];
       this.commit();
     }, "xs", 14);
-    head.append(grip, title, chev);
+    head.append(grip, title);
+    if (d.actions) head.append(d.actions);
+    head.append(chev);
     const body = document.createElement("div");
     body.className = "panel-body";
     body.append(d.body);
