@@ -935,6 +935,11 @@ export class Viewer {
   }
 
   /** Camera state (image-pixel center + device px per image px). */
+  /** The user has panned or zoomed since the last fit. */
+  isNavigated(): boolean {
+    return this.userNavigated;
+  }
+
   getCamera(): { cx: number; cy: number; scale: number } {
     return { cx: this.cx, cy: this.cy, scale: this.scale };
   }
@@ -964,6 +969,10 @@ export class Viewer {
   // ---- camera & input ---------------------------------------------------
 
   private resize(): void {
+    // Hidden or detached (a view swapped out of its pane): keep the buffer
+    // and camera, so it shows at once when it's back instead of redrawing
+    // from a 1×1 buffer.
+    if (this.canvas.clientWidth === 0 || this.canvas.clientHeight === 0) return;
     const dpr = window.devicePixelRatio || 1;
     const w = Math.max(1, Math.round(this.canvas.clientWidth * dpr));
     const h = Math.max(1, Math.round(this.canvas.clientHeight * dpr));

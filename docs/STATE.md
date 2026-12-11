@@ -5,6 +5,104 @@
 > history lives in `git log`. New feature ideas go to `BACKLOG.md`, durable
 > decisions with rationale to `CLAUDE.md`.
 
+## Layout redesign: branch `layout-redesign`, user-verified 2026-12-07, PR #31 (branch in anshrg/voyager; #32 `match-display` is stacked on it)
+
+Design: the approved prototype (claude.ai artifact UXRp4jgQdJz7bkUAstMXMZ), agreed with Ansh. `src/main.ts` was rewritten. The sections further down that describe the sidebar, frame bar, view switch (Image | Table | Header), Split, ◀ ▶ or the collapsible tool bar describe the **old shell**. Their feature semantics (regions, RGB, linking, tables) still hold; where they place controls, this section wins.
+
+**Shell DOM**: `#app > [.work > [.vtabs, .dock-left, .center > (.htabs, .stage > (.tools, .panes)), .dock-right], .dockb]`. The bottom dock spans the whole window, so the inspector toggle at its right end stays in the window's bottom-right corner (user request, 2026-12-07). The CSS is a block at the end of styles.css ("Shell (layout redesign)"); about 100 obsolete shell rules were pruned.
+
+**Model** (main.ts):
+- `Frame {file, hdu, part, views, composite, hiddenBy}`: an open file (or a composite or crossmatch result).
+- `ImageView`: one per (frame, hdu), with its own `.view-cell` and a Viewer created lazily.
+- `Pane {frame, hdu, part}`: shows one thing.
+- A given (frame, hdu, part) shows in **at most one pane**; showing it again focuses that pane.
+- `show(f, hdu, part, "focus" | "new" | pane, at?)` is the single entry point.
+- `MAX_LIVE_VIEWERS = 10` WebGL contexts: off-screen views are retired LRU and keep their display settings and regions (`savedView`, `pendingRegions`).
+- **Camera carry**: an image replacing an image in a pane keeps the sky position only if the user had panned or zoomed it (`Viewer.isNavigated()`); otherwise it opens fitted.
+
+**Menu bar** (`src/appmenu.ts`):
+- Built from JS with `@tauri-apps/api/menu`: Voyager, File, Edit, View, Image, Region, Table, Window.
+- `AppMenu.sync(state)` diffs checkmarks and enabled states.
+- Until it installs, the app shows Tauri's default menu.
+- **Key routing**:
+  - WKWebView offers ⌘-keys to the page first, and a `preventDefault` there blocks the menu accelerator.
+  - So the page handles only bare keys (B blink, G grid↔single, [ ] cycle panes, Delete, Enter, Esc) plus ⌘Z / ⇧⌘Z outside text fields.
+  - The menu owns ⌘O/W/⇧W/S/L/G/0/1–4/,, ⇧⌘E, ⇧⌘A and ⌥⌘0 (Inspector; not ⌥⌘I, which opens WebKit's Web Inspector in dev builds).
+  - `menuFallback` handles those keys in the page only if the menu failed to install.
+- Edit ▸ Undo/Redo are custom items (`undoRedo`): a text field's own undo, else the focused table's `undoEdit()`, else the focused image's region undo.
+
+**Frame tabs** (`src/frametabs.ts`):
+- Top strip or left list (pref `frameTabs`, the first `kind: "choice"` pref; also under View ▸ Frame Tabs).
+- On a top tab, hovering opens an extension popover; clicking the active tab toggles it. The active left tab lists its extensions inline.
+- Extension rows: click shows the extension in the focused pane, "+" opens a new pane, the header icon shows the header.
+- An "open all" button opens every extension as panes.
+- The RGB and Crossmatch icon buttons sit with the tabs. A composite tab's chevron folds its band frames.
+- Drag along the strip to reorder. Drag onto a pane to show it there ("Show here").
+- Where a new pane comes from depends on the layout (`dropTargetAt`):
+  - Side by side and Single: the pane's right 38%.
+  - Stacked: its bottom 38%.
+  - Grid: a dashed "New pane" slot (`ui.ghost`, `ghostOn`) appears at the end of the grid while the pointer is over the panes, and the new pane is appended there. Inserting mid-grid reflowed every pane after it.
+
+**Opening files** (2026-12-11, awaiting user verification; user decision: opening must never replace what's on screen):
+- **Every opened file gets a new pane** (`openPath` → `addFrame(file, "new")`), as does a crossmatch result. A composite still takes the focused pane. Re-opening an open file focuses its pane (or gives it one).
+- One gesture is one batch: `openPaths(paths)` (dialog, argv, Finder; `dispatch_open` in lib.rs now takes a Vec and emits `voyager://open-request` with `string[]`). Batches run one after another (`openQueue`).
+- Layout: 1 → 2 panes switches Single to Side by side (in `show`); a batch of 3+ new files switches to Grid, unless the user sits in Single with several panes. More than `OPEN_PANES_MAX` (8) new files: the first gets a pane, the rest are tabs only, with a message pointing to ⇧⌘A.
+- **A multi-pane layout fills itself**: `setLayout` to Side / Stacked / Grid with exactly one pane gives the unshown frames panes in tab order (up to 8). With 2+ panes it only rearranges.
+- Clicking a tab is unchanged (focus its pane, else show it in the focused pane).
+
+**Panes and layout**:
+- Layout (Single / Side by side / Stacked / Grid, ⌘1–4) only arranges the open panes. Single shows the focused pane, with pane-number buttons in its head.
+- **Single stacks every pane in one grid cell** (`grid-area: 1 / 1`) and hides the others with `.pane-off` (`visibility: hidden`), not `display: none`. A WebGL canvas taken out of layout was torn down and flashed white on blink or ] / [. Focus inside a hidden pane is blurred.
+- `Viewer.resize()` also ignores 0×0 (hidden or detached), keeping its buffer and camera, so a view swapped back into a pane shows its last frame at once.
+- ⌘W closes the focused pane when there are several, else the frame.
+- Blink needs ≥ 2 image panes, runs in Single and restores the previous layout when stopped.
+- The header takes a full pane, with a card filter.
+
+**Inspector** (`src/docks.ts`):
+- Panels follow the focused pane's kind: Display (image), RGB composite (composite), Regions and Selected region (image or composite), Positions, Find by coordinate and Export (table), Info (all).
+- Drag a panel by its header to reorder it or dock it left; the chevron collapses it; Window ▸ toggles each panel; Reset Panel Layout restores the default.
+- The layout persists in localStorage `voyager.panels`; inspector on/off in `voyager.inspector`.
+
+**Bottom dock**: layout buttons, Blink, Lock (off → sky → pixel, with a badge), Go to, Fit, then messages (`say`), region info and readout.
+- **Go to** (⌘G): on an image it centres there; on a table it filters rows near the coordinate (Find).
+
+**Removed**: the sidebar, the Open… button, the view switch, Split, the frame-bar ◀ ▶, the tool bar collapse, and the Rust menu code.
+
+**New modules**: `src/positions.ts` (pure row-position heuristics and projection, moved out of main.ts) and `src/icons.ts`.
+
+**Verification data**: `python3 scripts/gen_verify_data.py <outdir>` writes:
+- `combo.fits`: a 256² TAN image plus a 12-row CATALOG on its blobs.
+- `combo_shifted.fits`: the same sky on a shifted grid rotated 25°.
+- `cross_catalog.fits`: 24 rows, 12 of which match combo's CATALOG within 0.2″.
+
+**Gotchas**:
+- A detached view cell makes the Viewer's ResizeObserver see 0×0: the buffer drops to 1×1 and it refits unless navigated, then refits again on reattach.
+- Pane heads rebuild only when their signature changes. Rebuilding on the focusing pointerdown would swallow a click on the pane's ×.
+- `RegionProps.builtKey` starts as null, so the empty-selection hint shows on the first sync.
+
+**Gates**: tsc clean, `npm run build` OK, test:ts 243/243, Rust 118 passed.
+
+**Verified by Claude (screenshots only, no input simulation)**:
+- Top and left tab layouts render.
+- An image fits centred; a table pane works.
+- The inspector follows the focused pane, and Display gets its histogram.
+- The bottom dock renders.
+
+**Round 1 (user, 2026-12-07)**: all 17 checks passed. Notes:
+- (5) Dragging to a new pane felt odd in Grid. Fixed with the grid slot above.
+- (7) Blink, and any pane switch in Single, flashed white (an old issue). Fixed with the visibility stacking above.
+- (11) ⌥⌘I also opened devtools, and the inspector needed a collapse button. The shortcut is now ⌥⌘0, and a single toggle sits at the right end of the bottom dock (`inspector` icon). The user wanted one button in a fixed spot, so there's none on the inspector itself.
+
+**Round 2 (user, 2026-12-07, partial)**: the Grid slot works. New reports:
+- Dragging a tab selected text in the tabs and pane heads. WebKit starts and extends a selection even from a `user-select: none` element, so tabs and panel headers now `preventDefault` on mousedown, and `body.dragging-tab` / `body.dragging-panel` turn selection off everywhere during a drag.
+- Panes were blank on first open with no sign of loading. Nothing draws until zscale returns, and the old shell kept "Opening…" up until then. Now `busy()` lays a "Loading …" spinner over the pane (image: from `ensureViewer` until `loadViewImage` resolves; table: until `load`; header: until `getHeader`). It fades in after 150 ms, so fast loads don't flicker. `openPath` keeps "Opening …" in the dock until the new frame's image is in.
+
+Round 2 more (user, 2026-12-07): the Stacked bottom-edge drop works, and the white flash is gone. Asks:
+- One inspector toggle, bottom right: done; the context-line button was removed.
+- Make a tab drag visible: the cursor turned into a crosshair over images. Now `body.dragging-tab *` forces `cursor: grabbing !important`, which beats the canvas crosshair and the viewer's inline cursors, and a `.ftab-ghost` copy of the tab (icon, name, extension) follows the pointer.
+
+Round 3 (user, 2026-12-07): "all is looking good". That covers the drag visuals, no text selection, ⌥⌘0, and the single inspector toggle, which was then moved so the bottom dock spans the window and the toggle sits in its corner. The loading spinner on a large file wasn't reported on separately.
+
 ## Preferences panel + zoom-to-cursor + pan cursor — PR #26 (H. Akins), merged with main 2026-12-06
 
 Merge note: main's global flat-checkbox rules (`input[type="checkbox"]`) outranked `.prefs-switch`, so they now exclude it via `:not(.prefs-switch)`.
@@ -12,7 +110,7 @@ Merge note: main's global flat-checkbox rules (`input[type="checkbox"]`) outrank
 - **Prefs store**: `src/prefs.ts` keeps preferences in localStorage (`voyager.prefs`, JSON), with typed `getPref`/`setPref`/`onPrefChange`. Code reads a pref where it uses it, so a change applies to every frame at once.
 - **Adding a pref**: add a field to `Prefs` and `DEFAULTS`, a validator line in `load`, and a `PREF_DEFS` entry (section, label, help, keywords; `kind: "toggle"` for booleans). New sections go in `PREF_SECTIONS`. The panel needs no other change. Other control kinds (choice, number) aren't built yet.
 - **Panel** (`src/prefspanel.ts`, `PreferencesPanel`):
-  - It opens from **Voyager → Preferences… ⌘,**. `app_menu` in lib.rs is Tauri's `Menu::default` with the item inserted after About, and the menu event emits `voyager://open-preferences`. A frontend ⌘, keydown is a fallback.
+  - It opens from **Voyager → Preferences… ⌘,** in the frontend-built menu bar (`src/appmenu.ts`; see Layout redesign). The old Rust `app_menu` and the `voyager://open-preferences` event are gone.
   - Layout: a floating sheet over a dimmed backdrop, a section sidebar, and a search box that takes focus on open.
   - Search ANDs whitespace-separated terms over section, label, help and keywords. Results from all sections are listed under section headings, with `<mark>` highlights and per-section counts in the sidebar.
   - Keys: Esc clears the search, then closes; ⌘, and ⌘W close; ⌘F focuses search. A capture-phase keydown stops app shortcuts (g/b/[/]/Delete/⌘Z) from reaching the image while the panel is open.

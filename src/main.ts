@@ -1,27 +1,44 @@
+// Voyager's UI shell (layout redesign). The model:
+//
+//   Frame      one open file or derived product (RGB composite, crossmatch
+//              result): one tab. Frame tabs sit across the top or down the
+//              left (a preference).
+//   ImageView  one image extension of a frame, with its own Viewer (WebGL
+//              context), display settings, region layers and markers. Created
+//              when first shown; its Viewer may be retired off screen (the
+//              WebKit context cap) and rebuilt with the same settings.
+//   Pane       shows one extension of one frame: an image, a table, or a
+//              header. Panes are opened explicitly (+ / Open All); Layout
+//              (Single / Side by side / Stacked / Grid) only arranges them.
+//              Clicking a tab or extension shows it in the focused pane.
+//
+// Around the panes: the tool palette (what the pointer does), the inspector
+// docks (panels that follow the focused pane), the bottom dock (layout,
+// compare, go to, readout) and the native menu bar (appmenu.ts).
+
 import {
   closeFits,
   exportTable,
   exportTableCsv,
   getBandInfo,
   getHeader,
+  getWcs,
   listOpenFiles,
   loadRegionFile,
-  onOpenPreferences,
   onOpenRequest,
   openFits,
   parseCoord,
-  pickFitsFiles,
   pickCsvSavePath,
+  pickFitsFiles,
   pickFitsSavePath,
   pickRegionFiles,
   pickRegionSavePath,
-  getWcs,
   resolveCoord,
   savePixelRegions,
-  transferRegions,
   tableColumns,
   tableColumnsF64,
   takePendingOpens,
+  transferRegions,
   xmatchTables,
   type CardValue,
   type DetectedBand,
@@ -36,78 +53,47 @@ import {
   type XmatchMode,
   type XmatchSummary,
 } from "./api";
-import type { CreatableShape } from "./render/regionlayer";
-import { HistogramPanel } from "./render/histogram";
-import { TableView } from "./render/table";
-import { COLORMAPS, STRETCHES, Viewer, type RegionTool, type Stretch } from "./render/viewer";
-import { Wcs } from "./render/wcs";
-import { MAX_BANDS } from "./render/trilogy";
-import { gridMapFor } from "./render/warp";
-import {
-  buildRegionPanel,
-  newLayer,
-  renderRegionLayers,
-  type RegionLayer,
-  type RegionPanelHost,
-} from "./regionpanel";
+import { AppMenu, type AppMenuHost, type Lock, type PaneLayout } from "./appmenu";
+import { Docks, type PanelDef } from "./docks";
+import { FrameTabs, type ExtRow, type FrameTabsHost, type Part, type TabItem } from "./frametabs";
+import { icon, iconButton, type IconName } from "./icons";
+import { DEC_NAMES, RA_NAMES, X_NAMES, Y_NAMES, findColIndex, projectRows, rowPosition, type PosOverride } from "./positions";
+import { getPref, onPrefChange, setChoicePref } from "./prefs";
+import { PreferencesPanel } from "./prefspanel";
+import { buildRegionPanel, newLayer, renderRegionLayers, type RegionLayer, type RegionPanelHost } from "./regionpanel";
 import { RegionProps } from "./regionprops";
 import { RegionTools } from "./regiontools";
-import { PreferencesPanel } from "./prefspanel";
+import { HistogramPanel } from "./render/histogram";
+import type { CreatableShape } from "./render/regionlayer";
+import { TableView, presetHiddenColumns, tableExportColumns } from "./render/table";
+import { MAX_BANDS } from "./render/trilogy";
+import { COLORMAPS, STRETCHES, Viewer, type RegionTool, type Stretch } from "./render/viewer";
+import { gridMapFor } from "./render/warp";
+import { Wcs } from "./render/wcs";
 import { compositeDraw, distinctUnits, initialRgbState, moveRgbBand, renderRgbPanel, type RgbState } from "./rgb";
 
-type ViewTab = "image" | "table" | "header";
+// ---- model ------------------------------------------------------------------
 
-/** One open FITS file = one DS9-style frame. Each frame owns its own Viewer
- *  (its own canvas + WebGL context) so pan/zoom, scale limits, stretch,
- *  colormap, contrast/bias, regions, and marker all persist per frame with
- *  no capture/restore plumbing. The Viewer is created lazily the first time
- *  the frame is shown (keeps WebGL contexts down until needed). */
+/** What a pane shows, which decides the inspector panels that apply. */
+type Kind = "image" | "composite" | "table" | "header";
+
 interface Frame {
   file: FileSummary;
-  selectedHdu: number;
-  tab: ViewTab;
-  cards: HeaderCard[];
-  /** Region layers (loaded .reg files + untitled drawn layers); file
-   *  layers re-resolve per HDU (sky→WCS). Regions live in the Viewer. */
-  regionLayers: RegionLayer[];
-  /** Layer new regions are drawn into (null = none yet). */
-  activeLayer: number | null;
-  /** Container div in #frames-grid holding this frame's canvas + overlay. */
-  cell: HTMLElement;
-  /** Lazily created on first show; null until then. */
-  viewer: Viewer | null;
-  /** The image HDU currently loaded in the viewer (may differ from
-   *  selectedHdu in split mode, where the sidebar can point at the table HDU
-   *  while the viewer shows the file's linked image). null = viewer cleared. */
-  viewerHdu: number | null;
-  /** WCS of the currently shown image HDU (null = no WCS / non-image HDU).
-   *  Refreshed in loadFrameImage; drives WCS-lock + catalog overlay. */
-  wcs: Wcs | null;
-  /** Provenance of the source markers currently on this frame's viewer: the
-   *  catalog frame + its table HDU that produced them (for the marker→row
-   *  reverse link, including cross-file overlays). null = no markers, or they
-   *  did not come from a catalog overlay. May go stale if the markers are later
-   *  cleared by an image reload — harmless, since a hit test then finds none. */
-  sourceFrom: { frame: Frame; tableHdu: number } | null;
-  /** Manual override for this frame's table position columns (row→image
-   *  locate + overlay), bypassing the RA/Dec/X/Y name heuristics. Column
-   *  indices refer to the frame's table HDU. null = auto-detect by name. */
-  posOverride: PosOverride | null;
-  /** RGB composite frame: its bands + display state. Its `file`/HDU are the
-   *  reference band's (the grid it's drawn on; other bands are reprojected
-   *  onto it), so WCS, lock, regions, goto and overlays work unchanged.
+  /** The extension (and part) the frame was last shown on: its tab label,
+   *  and what clicking its tab or + shows. */
+  hdu: number;
+  part: Part;
+  /** Image views by HDU, created when first shown. */
+  views: Map<number, ImageView>;
+  /** RGB composite frame: its bands + display state. Its `file`/`hdu` are
+   *  the reference band's (the grid it's drawn on; other bands are
+   *  reprojected onto it), so WCS, lock, regions and goto work unchanged.
    *  null = an ordinary file frame. */
   composite: RgbState<Frame> | null;
-  /** Band frame folded into this composite: hidden from the frame bar, grid,
-   *  and cycling unless the composite chip is expanded. Kept open — the
-   *  composite reads its pixels through it. */
+  /** Band frame folded into this composite: its tab is listed under the
+   *  composite's only while that is expanded. Kept open — the composite
+   *  reads its pixels through it. */
   hiddenBy: Frame | null;
-  /** Display + region state saved when this frame's Viewer was destroyed
-   *  (folded into a composite), reapplied when it is rebuilt. */
-  savedView?: SavedView | null;
-  /** Regions to install (instead of re-reading files) on the next image
-   *  load: a restored band's edits, or band layers carried into a composite. */
-  pendingRegions?: PixelRegion[] | null;
 }
 
 /** A Viewer's user-visible state, kept across its destroy/rebuild. */
@@ -121,101 +107,100 @@ interface SavedView {
   camera: { cx: number; cy: number; scale: number };
 }
 
-/** Destroy a frame's Viewer, keeping its display settings and regions
- *  (including unsaved edits) for when it's rebuilt. */
-function retireViewer(frame: Frame): void {
-  const v = frame.viewer;
-  if (!v) return;
-  const cb = v.getContrastBias();
-  frame.savedView = {
-    colormap: v.getColormap(),
-    stretch: v.getStretch(),
-    scaleMode: v.getScaleMode(),
-    limits: v.getLimits(),
-    bias: cb.bias,
-    contrast: cb.contrast,
-    camera: v.getCamera(),
-  };
-  frame.pendingRegions = structuredClone(v.getRegions());
-  if (pinnedFrame === frame) {
-    pinnedFrame = null;
-    must<HTMLElement>("readout").classList.remove("pinned");
-  }
-  v.destroy();
-  frame.viewer = null;
-  frame.viewerHdu = null;
+interface ImageView {
+  frame: Frame;
+  hdu: number;
+  /** Holds the Viewer's canvases; moves into whichever pane shows the view. */
+  cell: HTMLElement;
+  viewer: Viewer | null;
+  /** WCS of the image (null = none, or not loaded yet). */
+  wcs: Wcs | null;
+  /** Region layers (loaded .reg files + drawn layers); the regions
+   *  themselves live in the Viewer. */
+  regionLayers: RegionLayer[];
+  /** Layer new regions are drawn into (null = none yet). */
+  activeLayer: number | null;
+  /** The catalog (frame + table HDU) whose sources are drawn on this view,
+   *  for the marker→row link. */
+  sourceFrom: { frame: Frame; tableHdu: number } | null;
+  /** Display state saved when the Viewer was retired, reapplied on rebuild. */
+  savedView: SavedView | null;
+  /** Regions to install (instead of re-reading files) on the next load: a
+   *  retired view's edits, copied layers, or band layers carried into a
+   *  composite. */
+  pendingRegions: PixelRegion[] | null;
+  /** When it was last put on screen (retire the stalest first). */
+  lastShown: number;
 }
 
-/** Reapply a retired Viewer's settings after its image has loaded (zscale
- *  has run by then, so the saved limits win). */
-async function restoreSavedView(frame: Frame): Promise<void> {
-  const v = frame.viewer;
-  const sv = frame.savedView;
-  if (!v || !sv || frame.composite) return;
-  frame.savedView = null;
-  v.setColormap(sv.colormap);
-  v.setStretch(sv.stretch);
-  if (sv.scaleMode !== v.getScaleMode()) await v.applyScaleMode(sv.scaleMode);
-  v.setLimits(sv.limits[0], sv.limits[1]);
-  v.setContrastBias(sv.bias, sv.contrast);
-  if (lockMode === "none") v.setCamera(sv.camera.cx, sv.camera.cy, sv.camera.scale);
-  if (frame === activeFrame()) syncToolbar(frame);
+interface Pane {
+  root: HTMLElement;
+  bar: HTMLElement;
+  body: HTMLElement;
+  frame: Frame;
+  hdu: number;
+  part: Part;
+  /** Table panes: their own TableView (layout memory is shared per table). */
+  table: TableView | null;
+  tableReady: Promise<void> | null;
+  /** Shown at the last render (a table refreshes when it reappears). */
+  wasVisible: boolean;
+  /** What the head was last built for: an unchanged head isn't rebuilt
+   *  (rebuilding on the press that focuses a pane would swallow a click on
+   *  its × button). */
+  barSig: string;
 }
 
-/** Manual position-column choice: RA/Dec (sky) or X/Y (pixel) column
- *  indices, set via the table tab's column picker. */
-type PosOverride =
-  | { kind: "sky"; raCol: number; decCol: number }
-  | { kind: "pixel"; xCol: number; yCol: number };
+/** The catalog whose sources are drawn on every image (Positions panel). */
+interface Overlay {
+  frame: Frame;
+  hdu: number;
+  ra: number[] | null;
+  dec: number[] | null;
+  xs: number[] | null;
+  ys: number[] | null;
+  total: number;
+}
 
 const frames: Frame[] = [];
-let active = -1;
-/** Header-card filter text (shared UI, applied to the active frame's cards). */
-let headerFilter = "";
-/** Tiled grid layout (several frames at once) vs single active frame. */
-let gridMode = false;
-/** Split view: image + table side by side (for a file with both). File-level,
- *  so it persists across HDU selection; only takes effect when the active
- *  frame's file has both an image and a table HDU. */
-let splitMode = false;
-/** Camera-lock across frames: "wcs" aligns by sky (world→pixel per frame),
- *  "pixel" mirrors raw pixel camera (same-size images), "none" is unlocked.
- *  The Lock button cycles none→wcs→pixel. */
-type LockMode = "none" | "wcs" | "pixel";
-let lockMode: LockMode = "none";
-/** Blink auto-cycle timer (undefined = off). */
+const panes: Pane[] = [];
+let focus: Pane | null = null;
+let layout: PaneLayout = "single";
+/** Layout to return to when Blink (which shows one pane at a time) stops. */
+let layoutBeforeBlink: PaneLayout | null = null;
+/** Camera lock across image views: "wcs" aligns on the sky (north up),
+ *  "pixel" mirrors raw pixel cameras, "none" leaves each alone. */
+let lockMode: Lock = "none";
 let blinkTimer: number | undefined;
-/** Region tool + draw shape (left tool bar) are global, applied to the
- *  active frame's viewer (only the active frame is editable at a time). */
+/** Pointer tool + draw shape: shared, applied to the focused image. */
 let regionTool: RegionTool = "pan";
 let createShape: CreatableShape = "circle";
-let regionTools: RegionTools | null = null;
+/** View whose readout is pinned (click in Pan), or null. */
+let pinnedView: ImageView | null = null;
+/** `${path}#${hdu}` the Display panel's histogram shows. */
+let histLoadedFor: string | null = null;
+let overlay: Overlay | null = null;
+/** Manual position columns per table (`${path}#${hdu}`), for row→image
+ *  locate, the overlay and find, bypassing the RA/Dec/X/Y name guesses. */
+const posOverrides = new Map<string, PosOverride>();
+/** Column lists per table (metadata only; tables don't change shape). */
+const columnsCache = new Map<string, Promise<TableColumn[]>>();
+/** Display names for derived (crossmatch) tables, by their synthetic path. */
+const derivedNames = new Map<string, string>();
+let viewClock = 0;
+let inspectorOn = localStorage.getItem("voyager.inspector") !== "0";
 
 const BLINK_MS = 500;
+/** Live Viewers (WebGL contexts) kept for views that aren't on screen;
+ *  WebKit caps a page at ~16 contexts. */
+const MAX_LIVE_VIEWERS = 10;
+/** Most panes one gesture makes (a batch open, or a layout filling itself
+ *  from the tabs). Past it, files open as tabs only. */
+const OPEN_PANES_MAX = 8;
 
-let tableView: TableView | null = null;
-/** `${path}#${hdu}` the shared TableView currently displays. */
-let tableLoadedFor: string | null = null;
-let histPanel: HistogramPanel | null = null;
-/** Frame whose viewer holds a pinned readout (click in Pan), or null. */
-let pinnedFrame: Frame | null = null;
-/** `${path}#${hdu}` the shared histogram currently displays. */
-let histLoadedFor: string | null = null;
+// ---- small helpers ----------------------------------------------------------
 
-function activeFrame(): Frame | null {
-  return active >= 0 && active < frames.length ? frames[active] : null;
-}
-
-/** A band frame folded into a collapsed composite (not shown anywhere). */
-function isHidden(f: Frame): boolean {
-  return f.hiddenBy !== null && !f.hiddenBy.composite?.expanded;
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  className?: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (text !== undefined) node.textContent = text;
@@ -233,15 +218,11 @@ function basename(path: string): string {
   return i >= 0 ? path.slice(i + 1) : path;
 }
 
-/** Display names for derived (crossmatch) tables, keyed by their synthetic
- *  `voyager-derived://N` backend path. */
-const derivedNames = new Map<string, string>();
-
 function isDerivedPath(path: string): boolean {
   return path.startsWith("voyager-derived://");
 }
 
-/** User-facing name for a frame's path (match name for derived tables). */
+/** User-facing name for a path (the match name for derived tables). */
 function displayName(path: string): string {
   return derivedNames.get(path) ?? basename(path);
 }
@@ -272,11 +253,7 @@ function kindLabel(hdu: HduInfo): string {
 }
 
 function hduDetail(hdu: HduInfo): string {
-  if (hdu.kind === "bin_table" || hdu.kind === "ascii_table") {
-    const rows = hdu.nrows ?? 0;
-    const cols = hdu.ncols ?? 0;
-    return `${rows.toLocaleString()} rows × ${cols} cols`;
-  }
+  if (isTableHdu(hdu)) return `${(hdu.nrows ?? 0).toLocaleString()} rows × ${hdu.ncols ?? 0} cols`;
   if (hdu.shape.length === 0) return "no data";
   return `${hdu.shape.join(" × ")}  (BITPIX ${hdu.bitpix})`;
 }
@@ -289,7 +266,6 @@ function valueText(v: CardValue | null): string {
     case "Logical":
       return v.value ? "T" : "F";
     case "Int":
-      return String(v.value);
     case "Float":
       return String(v.value);
     case "Undefined":
@@ -301,572 +277,580 @@ function valueText(v: CardValue | null): string {
 
 /** An image HDU the viewer can display (2-D or a cube's first plane). */
 function isViewableImage(hdu: HduInfo): boolean {
-  return (
-    hdu.kind === "image" &&
-    hdu.shape.length >= 2 &&
-    hdu.shape[0] > 0 &&
-    hdu.shape[1] > 0 &&
-    hdu.data_len > 0
-  );
+  return hdu.kind === "image" && hdu.shape.length >= 2 && hdu.shape[0] > 0 && hdu.shape[1] > 0 && hdu.data_len > 0;
 }
 
-/** A table HDU the table viewer can display. */
 function isTableHdu(hdu: HduInfo): boolean {
   return hdu.kind === "bin_table" || hdu.kind === "ascii_table";
 }
 
-function frameHdu(frame: Frame): HduInfo {
-  return frame.file.hdus[frame.selectedHdu];
+function hasData(hdu: HduInfo): boolean {
+  return isViewableImage(hdu) || isTableHdu(hdu);
 }
 
-/** A file with both an image and a table HDU → split view is available. */
-function frameCanSplit(frame: Frame): boolean {
-  if (frame.composite) return false;
-  return frame.file.hdus.some(isViewableImage) && frame.file.hdus.some(isTableHdu);
+/** Typographic minus/dashes → ASCII hyphen-minus (readouts paste into code). */
+function asciiMinus(t: string): string {
+  return t.replace(/[−‒–—﹣－]/g, "-");
 }
 
-/** Split view is on AND meaningful for this frame's file. */
-function frameSplit(frame: Frame): boolean {
-  return splitMode && frameCanSplit(frame);
+function tableKey(path: string, hdu: number): string {
+  return `${path}#${hdu}`;
 }
 
-/** The image HDU the viewer should display: the selected HDU when it is an
- *  image, else (split mode) the file's first viewable image HDU. null = the
- *  viewer shows nothing. */
-function frameImageHdu(frame: Frame): number | null {
-  if (isViewableImage(frameHdu(frame))) return frame.selectedHdu;
-  if (frameSplit(frame)) {
-    const h = frame.file.hdus.find(isViewableImage);
-    return h ? h.index : null;
+function columnsOf(path: string, hdu: number): Promise<TableColumn[]> {
+  const key = tableKey(path, hdu);
+  let p = columnsCache.get(key);
+  if (!p) {
+    p = tableColumns(path, hdu);
+    columnsCache.set(key, p);
+    p.catch(() => columnsCache.delete(key));
   }
-  return null;
+  return p;
 }
 
-/** The table HDU the table pane should show: the selected HDU when it is a
- *  table, else (split mode) the file's first table HDU. null = no table. */
-function frameTableHdu(frame: Frame): number | null {
-  if (isTableHdu(frameHdu(frame))) return frame.selectedHdu;
-  if (frameSplit(frame)) {
-    const h = frame.file.hdus.find(isTableHdu);
-    return h ? h.index : null;
+let msgTimer: number | undefined;
+
+/** A message in the bottom dock (replaces the last; fades after a while). */
+function say(text: string, error = false): void {
+  const m = ui.msg;
+  m.textContent = text;
+  m.title = text;
+  m.classList.toggle("error", error);
+  clearTimeout(msgTimer);
+  msgTimer = window.setTimeout(() => {
+    if (m.textContent === text) m.textContent = "";
+  }, error ? 30000 : 12000);
+}
+
+/** A "Loading …" overlay on a pane's content until the returned function is
+ *  called. It fades in after a short delay (CSS), so fast loads don't
+ *  flicker. */
+function busy(host: HTMLElement, label: string): () => void {
+  const o = el("div", "busy");
+  o.append(el("span", "spinner"), el("span", "", label));
+  host.append(o);
+  return () => o.remove();
+}
+
+// ---- names, labels, kinds ---------------------------------------------------
+
+/** Tab / pane name: "RGB (F115W+F277W+F444W)" for a composite. */
+function frameName(f: Frame): string {
+  if (f.composite) return `RGB (${f.composite.bands.map((b) => b.label).join("+")})`;
+  return displayName(f.file.path);
+}
+
+/** Short extension name: "SCI", "PRIMARY", "HDU 3", "composite", "result". */
+function extLabel(f: Frame, hdu: number): string {
+  if (f.composite) return "composite";
+  if (isDerivedPath(f.file.path)) return "result";
+  const h = f.file.hdus[hdu];
+  if (!h) return `HDU ${hdu}`;
+  return h.name || (h.index === 0 ? "PRIMARY" : `HDU ${h.index}`);
+}
+
+function partLabel(f: Frame, hdu: number, part: Part): string {
+  return extLabel(f, hdu) + (part === "header" ? " · header" : "");
+}
+
+function frameTip(f: Frame): string {
+  const c = f.composite;
+  if (c) {
+    const n = c.bands.filter((b) => b.include).length;
+    return (
+      `RGB composite (${c.mode === "trilogy" ? `trilogy, ${n} of ${c.bands.length} bands mixed` : "3-color"}), ${c.nx}×${c.ny}\n` +
+      c.bands.map((b) => `${b.label}: ${b.path}`).join("\n")
+    );
   }
-  return null;
+  if (isDerivedPath(f.file.path)) {
+    const rows = f.file.hdus[0]?.nrows ?? 0;
+    return `${displayName(f.file.path)}: crossmatch result, ${rows.toLocaleString()} rows (in memory; File ▸ Export to save)`;
+  }
+  const n = f.file.hdus.length;
+  return `${f.file.path}\n${formatBytes(f.file.size)} · ${n} HDU${n === 1 ? "" : "s"} · opened in ${f.file.open_ms.toFixed(1)} ms`;
 }
 
-function renderHduList(): void {
-  const list = must<HTMLElement>("hdu-list");
-  list.replaceChildren();
-  const frame = activeFrame();
-  must<HTMLElement>("sidebar-head").textContent = frame?.composite ? "RGB composite" : "HDUs";
-  if (!frame) return;
-  const comp = frame.composite;
-  if (comp) {
-    renderRgbPanel(list, comp, {
-      changed: (structural) => pushComposite(frame, structural),
-      rerender: () => {
-        if (frame === activeFrame()) renderHduList();
-      },
+function kindOf(f: Frame, hdu: number, part: Part): Kind {
+  if (f.composite) return "composite";
+  if (part === "header") return "header";
+  const h = f.file.hdus[hdu];
+  if (h && isViewableImage(h)) return "image";
+  if (h && isTableHdu(h)) return "table";
+  return "header";
+}
+
+function paneKind(p: Pane): Kind {
+  return kindOf(p.frame, p.hdu, p.part);
+}
+
+function kindIcon(f: Frame, kind: Kind): IconName {
+  if (kind === "composite") return "rgb";
+  if (kind === "table" && isDerivedPath(f.file.path)) return "xmatch";
+  return kind === "header" ? "header" : kind;
+}
+
+/** Normalize what to show: a composite has one view and no header; an HDU
+ *  without data shows its header. */
+function normalize(f: Frame, hdu: number, part: Part): { hdu: number; part: Part } {
+  if (f.composite) return { hdu: f.hdu, part: "data" };
+  const h = f.file.hdus[hdu];
+  if (!h) return { hdu: f.hdu, part: f.part };
+  return { hdu, part: part === "data" && !hasData(h) ? "header" : part };
+}
+
+/** A frame's image HDU to link to: its current one if an image, else the
+ *  file's first viewable image. */
+function defaultImageHdu(f: Frame): number | null {
+  if (f.composite) return f.hdu;
+  const cur = f.file.hdus[f.hdu];
+  if (cur && isViewableImage(cur)) return f.hdu;
+  return f.file.hdus.find(isViewableImage)?.index ?? null;
+}
+
+// ---- image views ------------------------------------------------------------
+
+function viewFor(f: Frame, hdu: number): ImageView {
+  let v = f.views.get(hdu);
+  if (!v) {
+    v = {
+      frame: f,
+      hdu,
+      cell: el("div", "view-cell"),
+      viewer: null,
+      wcs: null,
+      regionLayers: [],
+      activeLayer: null,
+      sourceFrom: null,
+      savedView: null,
+      pendingRegions: null,
+      lastShown: 0,
+    };
+    f.views.set(hdu, v);
+  }
+  return v;
+}
+
+/** The image view a pane shows, or null for tables and headers. */
+function paneView(p: Pane): ImageView | null {
+  const k = paneKind(p);
+  return k === "image" || k === "composite" ? viewFor(p.frame, p.hdu) : null;
+}
+
+function focusView(): ImageView | null {
+  return focus ? paneView(focus) : null;
+}
+
+function allViews(): ImageView[] {
+  return frames.flatMap((f) => [...f.views.values()]);
+}
+
+function liveViews(): ImageView[] {
+  return allViews().filter((v) => v.viewer !== null);
+}
+
+function visiblePanes(): Pane[] {
+  if (layout === "single") return focus ? [focus] : [];
+  return panes;
+}
+
+function viewName(v: ImageView): string {
+  return `${frameName(v.frame)} · ${extLabel(v.frame, v.hdu)}`;
+}
+
+/** Loads in flight, so a second ensureViewer waits for the first. */
+const pendingLoads = new Map<ImageView, Promise<void>>();
+
+/** Create the view's Viewer (and load its image) if it has none. */
+function ensureViewer(view: ImageView): Promise<void> {
+  if (view.viewer) return pendingLoads.get(view) ?? Promise.resolve();
+  view.viewer = makeViewer(view);
+  // Nothing draws until the display limits (zscale) are in: say so.
+  const done = busy(view.cell, `Loading ${viewName(view)}…`);
+  const p = loadViewImage(view)
+    .catch((err: unknown) => say(`couldn't show ${viewName(view)}: ${String(err)}`, true))
+    .finally(() => {
+      done();
+      pendingLoads.delete(view);
     });
-    return;
-  }
-  for (const hdu of frame.file.hdus) {
-    const item = el("button", "hdu-item");
-    if (hdu.index === frame.selectedHdu) item.classList.add("selected");
-    const title = hdu.name
-      ? `${hdu.index}: ${hdu.name}`
-      : `${hdu.index}: ${hdu.index === 0 ? "PRIMARY" : "(unnamed)"}`;
-    item.append(
-      el("div", "hdu-title", title),
-      el("div", "hdu-kind", kindLabel(hdu)),
-      el("div", "hdu-detail", hduDetail(hdu)),
-    );
-    item.addEventListener("click", () => void selectHdu(hdu.index));
-    list.append(item);
+  pendingLoads.set(view, p);
+  return p;
+}
+
+/** Destroy a view's Viewer, keeping its display settings and regions
+ *  (unsaved edits too) for when it's rebuilt. */
+function retireViewer(view: ImageView): void {
+  const v = view.viewer;
+  if (!v) return;
+  const cb = v.getContrastBias();
+  view.savedView = {
+    colormap: v.getColormap(),
+    stretch: v.getStretch(),
+    scaleMode: v.getScaleMode(),
+    limits: v.getLimits(),
+    bias: cb.bias,
+    contrast: cb.contrast,
+    camera: v.getCamera(),
+  };
+  view.pendingRegions = structuredClone(v.getRegions());
+  if (pinnedView === view) setPinned(null);
+  v.destroy();
+  view.viewer = null;
+}
+
+/** Keep the live WebGL contexts under the cap: retire the views off screen
+ *  that were shown least recently. */
+function enforceViewerBudget(): void {
+  const live = liveViews();
+  if (live.length <= MAX_LIVE_VIEWERS) return;
+  const onScreen = new Set(visiblePanes().map(paneView));
+  const spare = live.filter((v) => !onScreen.has(v)).sort((a, b) => a.lastShown - b.lastShown);
+  let n = live.length;
+  for (const v of spare) {
+    if (n <= MAX_LIVE_VIEWERS) break;
+    retireViewer(v);
+    n--;
   }
 }
 
-function renderCards(): void {
-  const tbody = must<HTMLTableSectionElement>("card-body");
-  tbody.replaceChildren();
-  const frame = activeFrame();
-  if (!frame) return;
-  const needle = headerFilter.toLowerCase();
-  for (const card of frame.cards) {
-    if (
-      needle &&
-      !card.key.toLowerCase().includes(needle) &&
-      !valueText(card.value).toLowerCase().includes(needle) &&
-      !(card.comment ?? "").toLowerCase().includes(needle)
-    ) {
-      continue;
-    }
-    const tr = el("tr");
-    tr.append(
-      el("td", "card-key", card.key),
-      el("td", "card-value", valueText(card.value)),
-      el("td", "card-comment", card.comment ?? ""),
-    );
-    tbody.append(tr);
-  }
+/** Reapply a retired Viewer's settings once its image has loaded (zscale has
+ *  run by then, so the saved limits win). */
+async function restoreSavedView(view: ImageView): Promise<void> {
+  const v = view.viewer;
+  const sv = view.savedView;
+  if (!v || !sv || view.frame.composite) return;
+  view.savedView = null;
+  v.setColormap(sv.colormap);
+  v.setStretch(sv.stretch);
+  if (sv.scaleMode !== v.getScaleMode()) await v.applyScaleMode(sv.scaleMode);
+  v.setLimits(sv.limits[0], sv.limits[1]);
+  v.setContrastBias(sv.bias, sv.contrast);
+  if (lockMode === "none") v.setCamera(sv.camera.cx, sv.camera.cy, sv.camera.scale);
+  if (view === focusView()) syncDisplay();
 }
 
-function renderStatus(): void {
-  const status = must<HTMLElement>("status-file");
-  const frame = activeFrame();
-  if (!frame) {
-    status.textContent = "No file open";
-    return;
-  }
-  const f = frame.file;
+function setPinned(view: ImageView | null): void {
+  pinnedView = view;
+  ui.readout.classList.toggle("pinned", view !== null);
+  ui.readout.title = view ? "Pinned readout: select to copy; Esc releases it" : "";
+}
+
+/** The Viewer callbacks close over their view. The readout follows whichever
+ *  view the pointer is over; panel-driving callbacks act for the focused one
+ *  (a press on a pane focuses it first). */
+function makeViewer(view: ImageView): Viewer {
+  return new Viewer(view.cell, {
+    onReadout: (info) => {
+      // A pinned readout belongs to its view: hovering others doesn't move it.
+      if (pinnedView && view !== pinnedView) return;
+      ui.readout.textContent = asciiMinus(
+        info.x === null ? "" : `x ${info.x}  y ${info.y}  ${info.value}${info.sky ? `  ${info.sky}` : ""}`,
+      );
+    },
+    onPin: (pinned) => {
+      if (!pinned && pinnedView !== view) return;
+      if (pinned && pinnedView && pinnedView !== view) pinnedView.viewer?.escape();
+      setPinned(pinned ? view : null);
+    },
+    onLimits: (lo, hi) => {
+      if (view !== focusView()) return;
+      showLimits(lo, hi);
+      hist.setLimits(lo, hi);
+    },
+    onContrastBias: (bias, contrast) => {
+      if (view === focusView()) showContrastBias(bias, contrast);
+    },
+    onRegionPick: (desc) => {
+      if (view !== focusView()) return;
+      ui.regionInfo.textContent = desc ?? "";
+      if (docks.isShown("selection")) regionProps.sync();
+      syncTools();
+    },
+    onRegionsChanged: () => {
+      if (view === focusView()) renderRegionPanel();
+    },
+    drawLayer: () => drawLayerFor(view),
+    onCameraChange: (cx, cy, scale) => mirrorCameraFrom(view, cx, cy, scale),
+    onSourcePick: (row) => void locateSourceRow(view, row),
+  });
+}
+
+/** Load a view's image (or composite) into its Viewer, then its WCS,
+ *  regions, saved settings, catalog markers and the shared lock camera. */
+async function loadViewImage(view: ImageView): Promise<void> {
+  const v = view.viewer;
+  if (!v) return;
+  const { frame, hdu } = view;
+  v.setTool(view === focusView() ? regionTool : "pan");
+  v.setCreateShape(createShape);
   if (frame.composite) {
     const c = frame.composite;
-    const n = c.bands.filter((b) => b.include).length;
-    status.textContent =
-      `RGB composite (${c.mode}) — ${c.bands.map((b) => b.label).join(" + ")} — ` +
-      `${c.nx}×${c.ny} — ${c.mode === "trilogy" ? `${n} of ${c.bands.length} bands mixed` : "3-color"}`;
-    return;
-  }
-  if (isDerivedPath(f.path)) {
-    const rows = f.hdus[0]?.nrows ?? 0;
-    status.textContent = `${displayName(f.path)} — crossmatch result — ${rows.toLocaleString()} rows (in memory; Export… to save)`;
-    return;
-  }
-  const plural = f.hdus.length === 1 ? "" : "s";
-  status.textContent = `${f.path} — ${formatBytes(f.size)} — ${f.hdus.length} HDU${plural} — opened in ${f.open_ms.toFixed(1)} ms`;
-}
-
-/** The frame chips + multi-frame toggle button states. */
-function renderFrameBar(): void {
-  const bar = must<HTMLElement>("frame-bar");
-  bar.replaceChildren();
-  bar.style.display = frames.length > 0 ? "" : "none";
-  const addChip = (frame: Frame, nested: boolean): void => {
-    const i = frames.indexOf(frame);
-    const chip = el("div", nested ? "frame-chip nested" : "frame-chip");
-    if (i === active) chip.classList.add("active");
-    const comp = frame.composite;
-    if (comp) {
-      chip.classList.add("rgb-chip");
-      const tog = el("button", "frame-chip-close", comp.expanded ? "▾" : "▸");
-      tog.title = comp.expanded ? "Hide the band frames" : "Show the band frames";
-      tog.addEventListener("click", (e) => {
-        e.stopPropagation();
-        comp.expanded = !comp.expanded;
-        // Collapsing while a band frame is active: fall back to the composite.
-        if (!comp.expanded && activeFrame()?.hiddenBy === frame) void setActive(frames.indexOf(frame));
-        else {
-          applyGridLayout();
-          renderFrameBar();
-        }
-      });
-      chip.append(tog);
-    }
-    const name = el("span", "frame-chip-name", frameName(frame));
-    name.title =
-      (comp ? comp.bands.map((b) => `${b.label}: ${b.path}`).join("\n") : frame.file.path) +
-      "\n(drag to reorder)";
-    chipFrames.set(chip, frame);
-    bindChipDrag(chip, frame);
-    const close = el("button", "frame-chip-close", "×");
-    close.title = comp ? "Close the composite (the band frames reappear)" : "Close frame";
-    close.addEventListener("click", (e) => {
-      e.stopPropagation();
-      void closeFrame(frames.indexOf(frame));
-    });
-    chip.append(name, close);
-    bar.append(chip);
-  };
-  chipFrames.clear();
-  for (const frame of frames) {
-    if (frame.hiddenBy) continue; // drawn nested under its composite
-    addChip(frame, false);
-    // Nested in the composite's band order (which drives the rainbow).
-    if (frame.composite?.expanded) for (const b of frame.composite.bands) addChip(b.frame, true);
-  }
-  // Right end of the frame bar: Fit (image frames), then previous/next
-  // frame (also [ and ]) when there are several.
-  if (frames.length > 0) {
-    const nav = el("div", "frame-nav");
-    const fit = el("button", "frame-nav-btn frame-fit-btn");
-    fit.title = "Fit the image to the window";
-    fit.innerHTML =
-      '<svg viewBox="0 0 18 18" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">' +
-      '<path d="M3.5 14.5 14.5 3.5"/><path d="M9.5 3.5h5v5"/><path d="M8.5 14.5h-5v-5"/></svg>';
-    fit.addEventListener("click", () => activeFrame()?.viewer?.fit());
-    fit.style.display = activeFrame()?.viewer && activeFrame()?.viewerHdu !== null ? "" : "none";
-    nav.append(fit);
-    if (frames.length > 1) {
-      const prev = el("button", "frame-nav-btn", "◀");
-      prev.title = "Previous frame ([)";
-      prev.addEventListener("click", () => cycleFrame(-1));
-      const next = el("button", "frame-nav-btn", "▶");
-      next.title = "Next frame (])";
-      next.addEventListener("click", () => cycleFrame(1));
-      nav.append(prev, next);
-    }
-    bar.append(nav);
-  }
-  regionTools?.syncView({
-    grid: gridMode,
-    blink: blinkTimer !== undefined,
-    lock: lockMode,
-    multi: frames.length > 1,
-  });
-}
-
-// ---- drag-to-reorder frame chips (#16) ---------------------------------------
-
-/** Chip element → its frame, rebuilt on every renderFrameBar. */
-const chipFrames = new Map<HTMLElement, Frame>();
-/** Pointer travel (CSS px) before a press on a chip becomes a drag. */
-const DRAG_START_PX = 4;
-
-/** Press on a chip: a click activates the frame; a drag past DRAG_START_PX
- *  reorders it among its siblings — top-level chips, or (for a band chip)
- *  the other bands of the same composite. Pointer events, not HTML5 DnD
- *  (unreliable in WKWebView). */
-function bindChipDrag(chip: HTMLElement, frame: Frame): void {
-  chip.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
-    const bar = must<HTMLElement>("frame-bar");
-    const parent = frame.hiddenBy;
-    const siblings = [...chipFrames.entries()]
-      .filter(([c, f]) => c !== chip && f.hiddenBy === parent)
-      .map(([c]) => c);
-    const x0 = e.clientX;
-    let dragging = false;
-    let drop: { chip: HTMLElement; after: boolean } | null = null;
-    chip.setPointerCapture(e.pointerId);
-
-    const clearMarks = (): void => {
-      for (const c of siblings) c.classList.remove("drop-before", "drop-after");
-    };
-    const onMove = (ev: PointerEvent): void => {
-      if (!dragging) {
-        if (Math.abs(ev.clientX - x0) < DRAG_START_PX) return;
-        dragging = true;
-        chip.classList.add("dragging");
-      }
-      // Auto-scroll the (horizontally scrolling) bar near its edges.
-      const br = bar.getBoundingClientRect();
-      if (ev.clientX < br.left + 30) bar.scrollLeft -= 12;
-      else if (ev.clientX > br.right - 30) bar.scrollLeft += 12;
-      // Nearest sibling by center; drop on whichever side the pointer is.
-      clearMarks();
-      drop = null;
-      let best = Infinity;
-      for (const c of siblings) {
-        const r = c.getBoundingClientRect();
-        const mid = (r.left + r.right) / 2;
-        const d = Math.abs(ev.clientX - mid);
-        if (d < best) {
-          best = d;
-          drop = { chip: c, after: ev.clientX > mid };
-        }
-      }
-      if (drop) drop.chip.classList.add(drop.after ? "drop-after" : "drop-before");
-    };
-    const onEnd = (ev: PointerEvent): void => {
-      chip.removeEventListener("pointermove", onMove);
-      chip.removeEventListener("pointerup", onEnd);
-      chip.removeEventListener("pointercancel", onEnd);
-      if (chip.hasPointerCapture(ev.pointerId)) chip.releasePointerCapture(ev.pointerId);
-      chip.classList.remove("dragging");
-      clearMarks();
-      if (!dragging) {
-        if (ev.type === "pointerup") void setActive(frames.indexOf(frame));
-        return;
-      }
-      const target = drop ? chipFrames.get(drop.chip) : undefined;
-      if (target && drop) reorderFrame(frame, target, drop.after);
-    };
-    chip.addEventListener("pointermove", onMove);
-    chip.addEventListener("pointerup", onEnd);
-    chip.addEventListener("pointercancel", onEnd);
-  });
-}
-
-/** Move `f` before/after `target` (same level). Top level: reorders `frames`
- *  (grid tiles, cycling, blink follow). Band chips: reorders the composite's
- *  bands, which re-spreads the rainbow unless weights were hand-edited. */
-function reorderFrame(f: Frame, target: Frame, after: boolean): void {
-  if (f === target || f.hiddenBy !== target.hiddenBy) return;
-  const comp = f.hiddenBy;
-  if (comp?.composite) {
-    const bands = comp.composite.bands;
-    const from = bands.findIndex((b) => b.frame === f);
-    const ti = bands.findIndex((b) => b.frame === target);
-    if (from < 0 || ti < 0) return;
-    // Index after removing `from`, so the drop side stays right either way.
-    const to = (ti > from ? ti - 1 : ti) + (after ? 1 : 0);
-    moveRgbBand(comp.composite, from, to);
-    syncFrameOrder(frames.filter((x) => !x.hiddenBy));
-    pushComposite(comp, true);
-    const label = comp.cell.querySelector(".frame-label");
-    if (label) label.textContent = frameName(comp);
-    if (comp === activeFrame()) {
-      renderHduList(); // weight rows follow the new order
-      renderStatus();
-    }
+    const { sources, display } = compositeDraw(c);
+    v.setComposite(sources, { path: frame.file.path, hdu, nx: c.nx, ny: c.ny, wcs: c.wcs });
+    v.setCompositeDisplay(display);
   } else {
-    const units = frames.filter((x) => !x.hiddenBy);
-    units.splice(units.indexOf(f), 1);
-    units.splice(units.indexOf(target) + (after ? 1 : 0), 0, f);
-    syncFrameOrder(units);
+    const info = frame.file.hdus[hdu];
+    await v.setImage(frame.file.path, hdu, info.shape[0], info.shape[1]);
   }
-  applyGridLayout();
-  renderFrameBar();
-}
-
-/** Rebuild `frames` from top-level units in order, each composite followed by
- *  its band frames (band order), keeping `active` on the same frame. */
-function syncFrameOrder(units: Frame[]): void {
-  const act = activeFrame();
-  const flat: Frame[] = [];
-  for (const u of units) {
-    flat.push(u);
-    if (u.composite) for (const b of u.composite.bands) flat.push(b.frame);
-  }
-  for (const x of frames) if (!flat.includes(x)) flat.push(x); // defensive
-  frames.splice(0, frames.length, ...flat);
-  active = act ? frames.indexOf(act) : -1;
-}
-
-/** Chip/label name: "RGB (F115W+F277W+F444W)" for a composite. */
-function frameName(frame: Frame): string {
-  if (frame.composite) return `RGB (${frame.composite.bands.map((b) => b.label).join("+")})`;
-  return displayName(frame.file.path);
-}
-
-/** Show/hide panes + toolbar controls to match the active frame's tab (or the
- *  split view, which shows the image and table panes side by side). */
-function renderView(): void {
-  const frame = activeFrame();
-  if (frame?.composite) frame.tab = "image"; // a composite has no table/header view
-  const hdu = frame ? frameHdu(frame) : null;
-  const isImg = hdu !== null && isViewableImage(hdu);
-  const isTbl = hdu !== null && isTableHdu(hdu);
-  const canSplit = frame ? frameCanSplit(frame) : false;
-  const split = frame ? frameSplit(frame) : false;
-
-  // In single-view, keep the active tab valid for this HDU's kind.
-  if (frame && !split) {
-    if (frame.tab === "image" && !isImg) frame.tab = isTbl ? "table" : "header";
-    if (frame.tab === "table" && !isTbl) frame.tab = isImg ? "image" : "header";
-  }
-  const tab = frame?.tab ?? "header";
-
-  const showImg = split || (tab === "image" && isImg);
-  const showTbl = split || (tab === "table" && isTbl);
-  const showHdr = !split && tab === "header";
-
-  must<HTMLElement>("view-panes").classList.toggle("split", split);
-  must<HTMLElement>("image-pane").style.display = showImg ? "" : "none";
-  must<HTMLElement>("table-pane").style.display = showTbl ? "" : "none";
-  must<HTMLElement>("header-pane").style.display = showHdr ? "" : "none";
-  // Sidebar Display section: single-band images only (a composite's RGB
-  // panel owns its levels/stretch/color).
-  must<HTMLElement>("display-section").style.display = showImg && !frame?.composite ? "" : "none";
-  if (showTbl) refreshOverlayButtons();
-
-  must<HTMLElement>("view-tabs").style.display =
-    !frame?.composite && (isImg || isTbl || canSplit) ? "" : "none";
-  must<HTMLElement>("tab-image").style.display = isImg ? "" : "none";
-  must<HTMLElement>("tab-table").style.display = isTbl ? "" : "none";
-  const splitBtn = must<HTMLElement>("tab-split");
-  splitBtn.style.display = canSplit ? "" : "none";
-  splitBtn.classList.toggle("active", split);
-  for (const t of ["image", "table", "header"] as const) {
-    must<HTMLElement>(`tab-${t}`).classList.toggle("active", !split && tab === t);
-  }
-  if (showTbl) tableView?.refresh();
-}
-
-/** Load histogram counts if the panel is open and showing a stale HDU. */
-function ensureHistogram(): void {
-  const frame = activeFrame();
-  if (!histPanel?.visible || !frame) return;
-  if (frame.composite) {
-    // Per-band histograms don't map onto a composite; the panel owns levels.
-    histPanel.clear();
-    histLoadedFor = null;
-    return;
-  }
-  const hdu = frame.viewerHdu;
-  if (hdu === null) return;
-  const key = `${frame.file.path}#${hdu}`;
-  if (histLoadedFor === key) return;
-  histLoadedFor = key;
-  void histPanel.load(frame.file.path, hdu, frame.viewer?.getLimits());
-}
-
-/** (Re)load the shared TableView for a frame's table HDU. */
-async function ensureTable(frame: Frame): Promise<void> {
-  if (!tableView) return;
-  const tblHdu = frameTableHdu(frame);
-  if (tblHdu === null) return;
-  const key = `${frame.file.path}#${tblHdu}`;
-  if (tableLoadedFor !== key) {
-    tableLoadedFor = key;
-    await tableView.load(frame.file.path, tblHdu);
-  }
-  if (frame === activeFrame()) {
-    tableView.refresh();
-    // Metadata-only call (no data touch); cheap enough to refresh on every
-    // activation so the column picker always matches this frame's table.
-    try {
-      refreshPosColumnPicker(await tableColumns(frame.file.path, tblHdu));
-    } catch {
-      // Picker just won't have columns to offer; overlay/locate still fall
-      // back to the name heuristics.
+  if (view.viewer !== v) return; // retired while loading
+  await loadViewWcs(view);
+  await applyRegionsFor(view);
+  await restoreSavedView(view);
+  applyOverlayTo(view);
+  // Under lock, a newly shown view adopts the shared camera (and north-up
+  // rotation; setImage reset rotation to 0).
+  if (lockMode !== "none") {
+    const fv = focusView();
+    const ref = fv && fv !== view && fv.viewer ? fv : liveViews().find((o) => o !== view);
+    if (ref?.viewer) {
+      const c = ref.viewer.getCamera();
+      applyLockedCamera(ref, view, c.cx, c.cy, c.scale);
+    } else {
+      v.setRotation(alignRotation(view));
     }
   }
+  if (view === focusView()) {
+    syncDisplay();
+    syncTools();
+  }
 }
 
-/** (Re)load every file layer of a frame against the image the viewer shows
- *  (its WCS/grid — in split mode that differs from the sidebar-selected table
- *  HDU). Untitled layers keep their metadata but their regions don't survive
- *  an image reload (pixel coordinates of another grid). */
-async function applyRegionsFor(frame: Frame): Promise<void> {
-  if (!frame.viewer) return;
-  const pending = frame.pendingRegions;
+async function loadViewWcs(view: ImageView): Promise<void> {
+  view.wcs = null;
+  try {
+    const params = await getWcs(view.frame.file.path, view.hdu);
+    if (params) view.wcs = new Wcs(params);
+  } catch {
+    // No WCS is normal; lock and overlays fall back to pixels.
+  }
+}
+
+// ---- camera lock ------------------------------------------------------------
+
+/** Broadcast one view's camera to every other live view under the lock.
+ *  setCamera doesn't re-emit onCameraChange, so this doesn't recurse. */
+function mirrorCameraFrom(src: ImageView, cx: number, cy: number, scale: number): void {
+  if (lockMode === "none") return;
+  for (const v of liveViews()) if (v !== src) applyLockedCamera(src, v, cx, cy, scale);
+}
+
+/** Map a source camera onto `dst`. Under "wcs" lock with a WCS on both, align
+ *  on the sky (center pixel → world → dst pixel, zoom by plate-scale ratio);
+ *  otherwise (or off dst's sky) mirror raw pixels. */
+function applyLockedCamera(src: ImageView, dst: ImageView, cx: number, cy: number, scale: number): void {
+  if (!dst.viewer) return;
+  dst.viewer.setRotation(alignRotation(dst));
+  if (lockMode === "wcs" && src.wcs && dst.wcs) {
+    const [ra, dec] = src.wcs.pixToWorld(cx, cy);
+    const p = dst.wcs.worldToPix(ra, dec);
+    if (p) {
+      dst.viewer.setCamera(p[0], p[1], (scale * dst.wcs.pixScale()) / src.wcs.pixScale());
+      return;
+    }
+  }
+  dst.viewer.setCamera(cx, cy, scale);
+}
+
+/** Rotation that renders a view north-up (wcs lock only), so every view
+ *  shares one sky orientation. */
+function alignRotation(view: ImageView): number {
+  if (lockMode !== "wcs" || !view.wcs || !view.viewer) return 0;
+  const c = view.viewer.getCamera();
+  return northUpRotation(view.wcs, c.cx, c.cy);
+}
+
+/** Angle to rotate the image so +Dec points up, at the view-center pixel. */
+function northUpRotation(wcs: Wcs, cx: number, cy: number): number {
+  const [ra, dec] = wcs.pixToWorld(cx, cy);
+  const north = wcs.worldToPix(ra, dec + 1 / 3600);
+  if (!north) return 0;
+  const nx = north[0] - cx;
+  const ny = north[1] - cy;
+  if (nx === 0 && ny === 0) return 0;
+  // Image y is up; the shader rotates CCW: bring atan2(ny, nx) to 90°.
+  return Math.PI / 2 - Math.atan2(ny, nx);
+}
+
+/** A pane switched images: the new one looks at the same place (same sky
+ *  through the WCS, else the same pixels when the grids match). */
+function carryCamera(src: ImageView, cam: { cx: number; cy: number; scale: number }, dst: ImageView): void {
+  const v = dst.viewer;
+  if (!v || lockMode !== "none") return;
+  if (src.wcs && dst.wcs) {
+    const [ra, dec] = src.wcs.pixToWorld(cam.cx, cam.cy);
+    const p = dst.wcs.worldToPix(ra, dec);
+    if (p) v.setCamera(p[0], p[1], (cam.scale * dst.wcs.pixScale()) / src.wcs.pixScale());
+    return;
+  }
+  const a = src.frame.file.hdus[src.hdu];
+  const b = dst.frame.file.hdus[dst.hdu];
+  if (a && b && a.shape[0] === b.shape[0] && a.shape[1] === b.shape[1]) v.setCamera(cam.cx, cam.cy, cam.scale);
+}
+
+function setLock(mode: Lock): void {
+  lockMode = mode;
+  const fv = focusView();
+  if (mode !== "none" && fv?.viewer) {
+    // Orient the focused view (north-up under wcs), then broadcast.
+    fv.viewer.setRotation(alignRotation(fv));
+    const c = fv.viewer.getCamera();
+    mirrorCameraFrom(fv, c.cx, c.cy, c.scale);
+  } else {
+    for (const v of liveViews()) v.viewer?.setRotation(0);
+  }
+  syncDock();
+  syncMenu();
+}
+
+function cycleLock(): void {
+  setLock(lockMode === "none" ? "wcs" : lockMode === "wcs" ? "pixel" : "none");
+  say(
+    lockMode === "none"
+      ? "Lock off: image panes pan and zoom on their own"
+      : `Lock ${lockMode === "wcs" ? "sky (WCS, north up)" : "pixel"}: image panes pan and zoom together`,
+  );
+}
+
+// ---- regions (per image view) -----------------------------------------------
+
+/** Visibility of a view's layers, for its viewer. */
+function layerStyleOf(view: ImageView): { hidden: Set<number> } {
+  return { hidden: new Set(view.regionLayers.filter((l) => !l.visible).map((l) => l.id)) };
+}
+
+/** (Re)load a view's file layers against its image (sky regions resolve
+ *  through its WCS), or install pending regions as they are. */
+async function applyRegionsFor(view: ImageView): Promise<void> {
+  const v = view.viewer;
+  if (!v) return;
+  const pending = view.pendingRegions;
   if (pending) {
-    // Restored band / composite carry-over: install the live regions as-is
-    // (file layers keep their edits; untitled layers survive).
-    frame.pendingRegions = null;
-    frame.viewer.setRegions(pending.length > 0 || frame.regionLayers.length > 0 ? pending : null);
-    frame.viewer.setLayerStyle(layerStyleOf(frame));
-    if (frame === activeFrame()) renderRegionPanel();
-    return;
-  }
-  const hdu = frame.viewerHdu ?? frame.selectedHdu;
-  const all: PixelRegion[] = [];
-  for (const layer of frame.regionLayers) {
-    if (!layer.path) continue;
-    try {
-      const result = await loadRegionFile(frame.file.path, hdu, layer.path);
-      layer.warnings = result.warnings;
-      for (const r of result.regions) all.push({ ...r, layer: layer.id });
-    } catch (err) {
-      layer.warnings = [String(err)];
+    view.pendingRegions = null;
+    v.setRegions(pending.length > 0 || view.regionLayers.length > 0 ? pending : null);
+  } else {
+    const all: PixelRegion[] = [];
+    for (const layer of view.regionLayers) {
+      if (!layer.path) continue;
+      try {
+        const result = await loadRegionFile(view.frame.file.path, view.hdu, layer.path);
+        layer.warnings = result.warnings;
+        for (const r of result.regions) all.push({ ...r, layer: layer.id });
+      } catch (err) {
+        layer.warnings = [String(err)];
+      }
     }
+    v.setRegions(all.length > 0 || view.regionLayers.length > 0 ? all : null);
   }
-  frame.viewer.setRegions(all.length > 0 || frame.regionLayers.length > 0 ? all : null);
-  frame.viewer.setLayerStyle(layerStyleOf(frame));
-  if (frame === activeFrame()) renderRegionPanel();
+  v.setLayerStyle(layerStyleOf(view));
+  if (view === focusView()) renderRegionPanel();
 }
 
-/** Visibility of a frame's layers, for the viewer. */
-function layerStyleOf(frame: Frame): { hidden: Set<number> } {
-  const hidden = new Set<number>();
-  for (const l of frame.regionLayers) {
-    if (!l.visible) hidden.add(l.id);
-  }
-  return { hidden };
-}
-
-/** Load .reg files as new layers on a frame (each appended, nothing replaced). */
-async function loadRegionLayers(frame: Frame, paths: string[]): Promise<void> {
-  if (!frame.viewer || paths.length === 0) return;
-  const hdu = frame.viewerHdu ?? frame.selectedHdu;
-  const readout = must<HTMLElement>("readout");
+/** Load .reg files as new layers on a view (each appended). */
+async function loadRegionLayers(view: ImageView, paths: string[]): Promise<void> {
+  if (!view.viewer || paths.length === 0) return;
   const msgs: string[] = [];
   for (const path of paths) {
     try {
-      const result = await loadRegionFile(frame.file.path, hdu, path);
+      const result = await loadRegionFile(view.frame.file.path, view.hdu, path);
       const layer = newLayer(basename(path), path);
       layer.warnings = result.warnings;
-      frame.regionLayers.push(layer);
-      frame.viewer.addRegions(result.regions.map((r) => ({ ...r, layer: layer.id })));
-      if (frame.activeLayer === null) frame.activeLayer = layer.id;
-      msgs.push(
-        `${layer.name}: ${result.regions.length}` +
-          (result.warnings.length > 0 ? ` (${result.warnings.length} warning${result.warnings.length === 1 ? "" : "s"})` : ""),
-      );
-      if (result.warnings.length > 0) console.warn(`region warnings (${path}):`, result.warnings);
+      view.regionLayers.push(layer);
+      view.viewer.addRegions(result.regions.map((r) => ({ ...r, layer: layer.id })));
+      if (view.activeLayer === null) view.activeLayer = layer.id;
+      const nw = result.warnings.length;
+      msgs.push(`${layer.name}: ${result.regions.length}${nw > 0 ? ` (${nw} warning${nw === 1 ? "" : "s"})` : ""}`);
+      if (nw > 0) console.warn(`region warnings (${path}):`, result.warnings);
     } catch (err) {
       msgs.push(`${basename(path)}: ${String(err)}`);
     }
   }
-  frame.viewer.setLayerStyle(layerStyleOf(frame));
-  if (frame === activeFrame()) {
-    readout.textContent = `regions — ${msgs.join(" · ")}`;
-    showRegionPanel(true);
-  }
+  view.viewer.setLayerStyle(layerStyleOf(view));
+  say(`regions: ${msgs.join(" · ")}`);
+  if (docks.isHidden("regions")) docks.setHidden("regions", false);
+  if (view === focusView()) renderRegionPanel();
 }
 
-/** The layer to draw a new region into: the active layer (re-shown if it
- *  was hidden), else a fresh "untitled" layer. Called by the viewer at the
- *  start of a create gesture. */
-function drawLayerFor(frame: Frame): number {
-  let layer = frame.regionLayers.find((l) => l.id === frame.activeLayer);
+async function loadRegionsViaDialog(): Promise<void> {
+  const view = focusView();
+  if (!view?.viewer) {
+    say("Focus an image pane to load regions onto it");
+    return;
+  }
+  await loadRegionLayers(view, await pickRegionFiles());
+}
+
+/** The layer a new region goes into: the active layer (re-shown if hidden),
+ *  else a new "untitled" one. The viewer asks at the start of a draw. */
+function drawLayerFor(view: ImageView): number {
+  let layer = view.regionLayers.find((l) => l.id === view.activeLayer);
   if (!layer) {
-    layer = newLayer(`untitled ${frame.regionLayers.filter((l) => !l.path).length + 1}`, null);
-    frame.regionLayers.push(layer);
-    frame.activeLayer = layer.id;
+    layer = newLayer(`untitled ${view.regionLayers.filter((l) => !l.path).length + 1}`, null);
+    view.regionLayers.push(layer);
+    view.activeLayer = layer.id;
   }
   if (!layer.visible) {
     layer.visible = true;
-    frame.viewer?.setLayerStyle(layerStyleOf(frame));
+    view.viewer?.setLayerStyle(layerStyleOf(view));
   }
-  if (frame === activeFrame()) renderRegionPanel();
+  if (view === focusView()) renderRegionPanel();
   return layer.id;
 }
 
 /** Save one layer as a .reg (image or sky frame); the layer then points at
- *  the saved file (so a later image reload re-reads the saved version). */
-async function saveRegionLayer(frame: Frame, id: number): Promise<void> {
-  const layer = frame.regionLayers.find((l) => l.id === id);
-  if (!layer || !frame.viewer) return;
-  const readout = must<HTMLElement>("readout");
-  const regions = frame.viewer.layerRegions(id).map(({ layer: _l, ...r }) => r as PixelRegion);
+ *  the saved file. */
+async function saveRegionLayer(view: ImageView, id: number): Promise<void> {
+  const layer = view.regionLayers.find((l) => l.id === id);
+  if (!layer || !view.viewer) return;
+  const regions = view.viewer.layerRegions(id).map(({ layer: _l, ...r }) => r as PixelRegion);
   if (regions.length === 0) {
-    readout.textContent = `layer ${layer.name} has no regions to save`;
+    say(`layer ${layer.name} has no regions to save`);
     return;
   }
   const out = await pickRegionSavePath(layer.path ?? `${layer.name.replace(/\s+/g, "_")}.reg`);
   if (!out) return;
   try {
-    const result = await savePixelRegions(
-      frame.file.path,
-      frame.viewerHdu ?? frame.selectedHdu,
-      regions,
-      regionSaveFrame?.value ?? "image",
-      out,
-    );
+    const frameSel = ui.regionSaveFrame.value === "sky" ? "sky" : "image";
+    const result = await savePixelRegions(view.frame.file.path, view.hdu, regions, frameSel, out);
     layer.path = out;
     layer.name = basename(out);
-    readout.textContent =
+    say(
       result.warnings.length > 0
-        ? `saved ${result.count} regions (${result.warnings.length} warned — see console)`
-        : `saved ${result.count} region${result.count === 1 ? "" : "s"} to ${out}`;
+        ? `saved ${result.count} regions (${result.warnings.length} warned; see the console)`
+        : `saved ${result.count} region${result.count === 1 ? "" : "s"} to ${out}`,
+    );
     if (result.warnings.length > 0) console.warn("region save warnings:", result.warnings);
     renderRegionPanel();
   } catch (err) {
-    readout.textContent = `region save failed: ${String(err)}`;
+    say(`region save failed: ${String(err)}`, true);
   }
 }
 
-/** Copy one layer of `src` onto other image frames as new layers (same
- *  name, never saved). Each region is matched on the sky (source WCS →
- *  target WCS); without a WCS on either side it is copied pixel-for-pixel.
- *  A target whose Viewer is retired (hidden band) gets it on rebuild. */
-async function copyRegionLayer(src: Frame, id: number, targets: Frame[]): Promise<void> {
+/** Save the focused view's active layer (File ▸ Save Region Layer, ⌘S). */
+function saveActiveLayer(): void {
+  const view = focusView();
+  if (!view) return;
+  const id = view.activeLayer ?? view.regionLayers[view.regionLayers.length - 1]?.id;
+  if (id === undefined) {
+    say("no region layer to save on this image");
+    return;
+  }
+  void saveRegionLayer(view, id);
+}
+
+/** Copy one layer onto other image views as new layers (same name, unsaved),
+ *  matched on the sky when both have a WCS, else pixel for pixel. A target
+ *  without a live Viewer gets it when shown. */
+async function copyRegionLayer(src: ImageView, id: number, targets: ImageView[]): Promise<void> {
   const layer = src.regionLayers.find((l) => l.id === id);
-  const srcHdu = src.viewerHdu ?? frameImageHdu(src);
-  if (!layer || !src.viewer || srcHdu === null) return;
+  if (!layer || !src.viewer) return;
   const regions = src.viewer.layerRegions(id).map(({ layer: _l, ...r }) => r as PixelRegion);
-  const readout = must<HTMLElement>("readout");
   if (regions.length === 0) {
-    readout.textContent = `layer ${layer.name} has no regions to copy`;
+    say(`layer ${layer.name} has no regions to copy`);
     return;
   }
   const msgs: string[] = [];
   for (const t of targets) {
-    const dstHdu = t.viewerHdu ?? frameImageHdu(t);
-    if (dstHdu === null) continue;
     try {
-      const res = await transferRegions(src.file.path, srcHdu, t.file.path, dstHdu, regions);
+      const res = await transferRegions(src.frame.file.path, src.hdu, t.frame.file.path, t.hdu, regions);
       const copy = newLayer(layer.name, null);
       copy.warnings = res.warnings;
       t.regionLayers.push(copy);
@@ -879,586 +863,1302 @@ async function copyRegionLayer(src: Frame, id: number, targets: Frame[]): Promis
         t.pendingRegions = [...(t.pendingRegions ?? []), ...tagged];
       }
       msgs.push(
-        `${frameName(t)}: ${res.regions.length}${res.sky ? "" : " (pixel copy — no WCS)"}` +
+        `${viewName(t)}: ${res.regions.length}${res.sky ? "" : " (pixel copy, no WCS)"}` +
           (res.warnings.length > 0 ? ` (${res.warnings.length} skipped)` : ""),
       );
     } catch (err) {
-      msgs.push(`${frameName(t)}: ${String(err)}`);
+      msgs.push(`${viewName(t)}: ${String(err)}`);
     }
   }
-  readout.textContent = `copied ${layer.name} → ${msgs.join(" · ")}`;
+  say(`copied ${layer.name} → ${msgs.join(" · ")}`);
 }
 
-/** Region panel body + save-frame select (built in buildUi). */
-let regionPanelBody: HTMLElement | null = null;
-/** Selected-region properties section of the panel (#7). */
-let regionProps: RegionProps | null = null;
-let regionSaveFrame: HTMLSelectElement | null = null;
+/** Views offered by a layer's Copy to… menu, in the order last listed. */
+let copyTargetList: ImageView[] = [];
 
-function showRegionPanel(show: boolean): void {
-  must<HTMLElement>("region-panel").style.display = show ? "" : "none";
-  syncRegionTools();
-  if (show) renderRegionPanel();
-}
-
-/** Reflect tool / panel / undo state on the region tool bar. */
-function syncRegionTools(): void {
-  const v = activeFrame()?.viewer;
-  regionTools?.sync({
-    tool: regionTool,
-    shape: createShape,
-    layersOpen: document.getElementById("region-panel")?.style.display !== "none",
-    canUndo: v?.canUndo() ?? false,
-    canRedo: v?.canRedo() ?? false,
-    hasSelection: v?.hasSelection() ?? false,
-    hasLayers: (activeFrame()?.regionLayers.length ?? 0) > 0,
-  });
-}
-
-/** Typographic minus/dashes → ASCII hyphen-minus. */
-function asciiMinus(t: string): string {
-  return t.replace(/[\u2212\u2012\u2013\u2014\uFE63\uFF0D]/g, "-");
-}
-
-/** Typed limit fields (Display section); a focused field isn't overwritten. */
-function showLimits(lo: number, hi: number): void {
-  for (const [id, v] of [
-    ["limit-lo", lo],
-    ["limit-hi", hi],
-  ] as const) {
-    const inp = must<HTMLInputElement>(id);
-    if (document.activeElement !== inp) inp.value = v.toPrecision(6);
-  }
-}
-
-/** Paint the current colormap into the Display section's color bar. */
-function drawColorbar(name: string): void {
-  const c = must<HTMLCanvasElement>("colorbar");
-  const cm = COLORMAPS.find((m) => m.name === name);
-  const ctx = c.getContext("2d");
-  if (!cm || !ctx) return;
-  c.width = 256;
-  c.height = 1;
-  const img = ctx.createImageData(256, 1);
-  for (let i = 0; i < 256; i++) {
-    img.data[4 * i] = cm.rgb[3 * i];
-    img.data[4 * i + 1] = cm.rgb[3 * i + 1];
-    img.data[4 * i + 2] = cm.rgb[3 * i + 2];
-    img.data[4 * i + 3] = 255;
-  }
-  ctx.putImageData(img, 0, 0);
-}
-
-/** Host callbacks for the panel, acting on the active frame. */
 const regionHost: RegionPanelHost = {
-  counts: () => activeFrame()?.viewer?.layerCounts() ?? new Map(),
+  counts: () => focusView()?.viewer?.layerCounts() ?? new Map(),
+  colors: () => focusView()?.viewer?.layerColors() ?? new Map(),
   toggleVisible: (id) => {
-    const f = activeFrame();
-    const l = f?.regionLayers.find((x) => x.id === id);
-    if (!f || !l) return;
+    const v = focusView();
+    const l = v?.regionLayers.find((x) => x.id === id);
+    if (!v || !l) return;
     l.visible = !l.visible;
-    f.viewer?.setLayerStyle(layerStyleOf(f));
+    v.viewer?.setLayerStyle(layerStyleOf(v));
     renderRegionPanel();
   },
   setActive: (id) => {
-    const f = activeFrame();
-    if (!f) return;
-    f.activeLayer = id;
+    const v = focusView();
+    if (!v) return;
+    v.activeLayer = id;
     renderRegionPanel();
   },
-  colors: () => activeFrame()?.viewer?.layerColors() ?? new Map(),
   setColor: (id, color, session) => {
-    // Writes each region's own color (undoable, saved with the layer). The
-    // layer list isn't re-rendered here: that would detach the open picker.
-    const v = activeFrame()?.viewer;
-    if (!v) return;
-    v.editRegions(v.layerIndices(id), (r) => {
+    // Each region's own color (undoable, saved with the layer). No re-render:
+    // it would detach the open picker.
+    const viewer = focusView()?.viewer;
+    viewer?.editRegions(viewer.layerIndices(id), (r) => {
       r.color = color;
     }, `layer-color-${id}-${session}`);
   },
   save: (id) => {
-    const f = activeFrame();
-    if (f) void saveRegionLayer(f, id);
+    const v = focusView();
+    if (v) void saveRegionLayer(v, id);
   },
   copyTargets: () => {
-    const src = activeFrame();
-    return frames
-      .map((f, i) => ({ f, i }))
-      .filter(({ f }) => f !== src && frameImageHdu(f) !== null)
-      .map(({ f, i }) => ({ key: i, name: frameName(f) }));
+    const src = focusView();
+    const out: ImageView[] = [];
+    const add = (v: ImageView): void => {
+      if (v !== src && !out.includes(v)) out.push(v);
+    };
+    for (const p of panes) {
+      const v = paneView(p);
+      if (v) add(v);
+    }
+    for (const f of frames) {
+      if (isDerivedPath(f.file.path)) continue;
+      const h = defaultImageHdu(f);
+      if (h !== null) add(viewFor(f, h));
+    }
+    copyTargetList = out;
+    return out.map((v, i) => ({ key: i, name: viewName(v) }));
   },
-  copyTo: (id, targets) => {
-    const f = activeFrame();
-    if (f) void copyRegionLayer(f, id, targets.map((i) => frames[i]).filter((t): t is Frame => !!t));
+  copyTo: (id, keys) => {
+    const v = focusView();
+    if (!v) return;
+    const targets = keys.map((k) => copyTargetList[k]).filter((t): t is ImageView => t !== undefined);
+    void copyRegionLayer(v, id, targets);
   },
   close: (id) => {
-    const f = activeFrame();
-    if (!f) return;
-    f.regionLayers = f.regionLayers.filter((l) => l.id !== id);
-    if (f.activeLayer === id) f.activeLayer = f.regionLayers[f.regionLayers.length - 1]?.id ?? null;
-    f.viewer?.removeLayer(id);
+    const v = focusView();
+    if (!v) return;
+    v.regionLayers = v.regionLayers.filter((l) => l.id !== id);
+    if (v.activeLayer === id) v.activeLayer = v.regionLayers[v.regionLayers.length - 1]?.id ?? null;
+    v.viewer?.removeLayer(id);
     renderRegionPanel();
   },
   load: () => void loadRegionsViaDialog(),
-  newLayer: () => {
-    const f = activeFrame();
-    if (!f) return;
-    const layer = newLayer(`untitled ${f.regionLayers.filter((l) => !l.path).length + 1}`, null);
-    f.regionLayers.push(layer);
-    f.activeLayer = layer.id;
-    renderRegionPanel();
-  },
+  newLayer: () => newRegionLayer(),
   showAll: (visible) => {
-    const f = activeFrame();
-    if (!f) return;
-    for (const l of f.regionLayers) l.visible = visible;
-    f.viewer?.setLayerStyle(layerStyleOf(f));
+    const v = focusView();
+    if (!v) return;
+    for (const l of v.regionLayers) l.visible = visible;
+    v.viewer?.setLayerStyle(layerStyleOf(v));
     renderRegionPanel();
   },
 };
 
-async function loadRegionsViaDialog(): Promise<void> {
-  const frame = activeFrame();
-  if (!frame?.viewer) return;
-  const picked = await pickRegionFiles();
-  await loadRegionLayers(frame, picked);
+function newRegionLayer(): void {
+  const v = focusView();
+  if (!v) return;
+  const layer = newLayer(`untitled ${v.regionLayers.filter((l) => !l.path).length + 1}`, null);
+  v.regionLayers.push(layer);
+  v.activeLayer = layer.id;
+  renderRegionPanel();
 }
 
-/** Re-render the layer list + selected-region section (if the panel is open). */
+/** Refresh the Regions + Selected region panels and the tool palette. */
 function renderRegionPanel(): void {
-  syncRegionTools(); // layer count drives the tool bar's edit section
-  if (!renderRegionLayerList()) return;
-  regionProps?.sync();
+  syncTools();
+  renderRegionLayerList();
+  if (docks.isShown("selection")) regionProps.sync();
 }
 
-/** Re-render just the layer list; false if the panel is closed. */
-function renderRegionLayerList(): boolean {
-  const panel = document.getElementById("region-panel");
-  if (!regionPanelBody || !panel || panel.style.display === "none") return false;
-  const f = activeFrame();
-  renderRegionLayers(regionPanelBody, f?.regionLayers ?? [], f?.activeLayer ?? null, regionHost);
+function renderRegionLayerList(): void {
+  if (!docks.isShown("regions")) return;
+  const v = focusView();
+  renderRegionLayers(ui.regionBody, v?.regionLayers ?? [], v?.activeLayer ?? null, regionHost);
+}
+
+// ---- panes ------------------------------------------------------------------
+
+function createPane(f: Frame, hdu: number, part: Part): Pane {
+  const root = el("section", "pane");
+  const bar = el("div", "pane-head");
+  const body = el("div", "pane-body");
+  root.append(bar, body);
+  const pane: Pane = { root, bar, body, frame: f, hdu, part, table: null, tableReady: null, wasVisible: false, barSig: "" };
+  // A press anywhere in a pane focuses it before the press acts (the
+  // viewer's callbacks then see it as focused).
+  root.addEventListener(
+    "pointerdown",
+    () => {
+      if (focus !== pane) setFocus(pane);
+    },
+    true,
+  );
+  f.hdu = hdu;
+  f.part = part;
+  fillPane(pane);
+  return pane;
+}
+
+/** Build a pane's body for what it shows. */
+function fillPane(pane: Pane): void {
+  pane.table?.destroy();
+  pane.table = null;
+  pane.tableReady = null;
+  const kind = paneKind(pane);
+  if (kind === "image" || kind === "composite") {
+    const v = viewFor(pane.frame, pane.hdu);
+    pane.body.replaceChildren(v.cell);
+    v.lastShown = ++viewClock;
+  } else if (kind === "table") {
+    pane.body.replaceChildren();
+    const t = new TableView(pane.body, (cells, columns) => void locateRow(pane, cells, columns));
+    pane.table = t;
+    const done = busy(pane.body, `Loading ${frameName(pane.frame)} · ${extLabel(pane.frame, pane.hdu)}…`);
+    pane.tableReady = t.load(pane.frame.file.path, pane.hdu).finally(done);
+  } else {
+    buildHeaderPane(pane);
+  }
+}
+
+/** A header pane: the cards, with a filter. */
+function buildHeaderPane(pane: Pane): void {
+  const { frame, hdu } = pane;
+  const bar = el("div", "pane-bar");
+  const filter = el("input", "field");
+  filter.type = "search";
+  filter.placeholder = "Filter cards";
+  filter.setAttribute("aria-label", "Filter header cards");
+  const count = el("span", "dim small");
+  bar.append(filter, count);
+  const table = el("table", "cards");
+  const thead = el("thead");
+  const hr = el("tr");
+  hr.append(el("th", "", "Keyword"), el("th", "", "Value"), el("th", "", "Comment"));
+  thead.append(hr);
+  const tbody = el("tbody");
+  table.append(thead, tbody);
+  const scroll = el("div", "header-scroll");
+  scroll.append(table);
+  pane.body.replaceChildren(bar, scroll);
+  let cards: HeaderCard[] = [];
+  const render = (): void => {
+    const needle = filter.value.toLowerCase();
+    tbody.replaceChildren();
+    let shown = 0;
+    for (const card of cards) {
+      const value = valueText(card.value);
+      if (
+        needle &&
+        !card.key.toLowerCase().includes(needle) &&
+        !value.toLowerCase().includes(needle) &&
+        !(card.comment ?? "").toLowerCase().includes(needle)
+      ) {
+        continue;
+      }
+      shown++;
+      const tr = el("tr");
+      tr.append(el("td", "card-key", card.key), el("td", "card-value", value), el("td", "card-comment", card.comment ?? ""));
+      tbody.append(tr);
+    }
+    count.textContent = `${shown} of ${cards.length} cards`;
+  };
+  filter.addEventListener("input", render);
+  const done = busy(pane.body, "Loading header…");
+  getHeader(frame.file.path, hdu)
+    .finally(done)
+    .then((c) => {
+      if (pane.frame !== frame || pane.hdu !== hdu || pane.part !== "header") return;
+      cards = c;
+      render();
+    })
+    .catch((err: unknown) => {
+      count.textContent = `couldn't read the header: ${String(err)}`;
+    });
+}
+
+/** Show something else in an existing pane. An image replacing an image
+ *  the user has panned or zoomed keeps looking at the same place (else it
+ *  starts fitted, like a fresh open). */
+function setPaneContent(pane: Pane, f: Frame, hdu: number, part: Part): void {
+  const prev = paneView(pane);
+  const cam = prev?.viewer?.isNavigated() ? prev.viewer.getCamera() : null;
+  pane.frame = f;
+  pane.hdu = hdu;
+  pane.part = part;
+  f.hdu = hdu;
+  f.part = part;
+  fillPane(pane);
+  const next = paneView(pane);
+  if (prev && cam && next && next !== prev) {
+    void ensureViewer(next).then(() => carryCamera(prev, cam, next));
+  }
+}
+
+function setFocus(p: Pane): void {
+  if (focus === p) return;
+  focus = p;
+  const fv = focusView();
+  // Only the focused image is editable.
+  for (const v of liveViews()) v.viewer?.setTool(v === fv ? regionTool : "pan");
+  ui.regionInfo.textContent = "";
+  renderAll();
+}
+
+/** Show (frame, hdu, part) in the focused pane, a new pane, or a given
+ *  pane. Each thing shows in one pane at most: if it's already open, that
+ *  pane takes focus instead. */
+function show(f: Frame, hdu: number, part: Part, where: "focus" | "new" | Pane, at?: number): void {
+  const n = normalize(f, hdu, part);
+  tabs.hidePopover();
+  if (where !== "focus") stopBlink(true);
+  const existing = panes.find((p) => p.frame === f && p.hdu === n.hdu && p.part === n.part);
+  if (existing) {
+    if (where !== "focus" && where !== existing) {
+      say(`${frameName(f)} · ${partLabel(f, n.hdu, n.part)} is already in pane ${panes.indexOf(existing) + 1}`);
+    }
+    setFocus(existing);
+    renderAll();
+    return;
+  }
+  if (where === "new" || panes.length === 0 || !focus) {
+    const p = createPane(f, n.hdu, n.part);
+    panes.splice(Math.min(at ?? panes.length, panes.length), 0, p);
+    focus = p;
+    if (layout === "single" && panes.length === 2) layout = "side";
+  } else {
+    const target = where === "focus" ? focus : where;
+    setPaneContent(target, f, n.hdu, n.part);
+    focus = target;
+  }
+  const fv = focusView();
+  for (const v of liveViews()) v.viewer?.setTool(v === fv ? regionTool : "pan");
+  renderAll();
+}
+
+/** Open every extension of a file that has data, each in its own pane. */
+function openAll(f: Frame): void {
+  tabs.hidePopover();
+  const hdus = f.composite ? [f.hdu] : f.file.hdus.filter(hasData).map((h) => h.index);
+  const add = hdus.filter((h) => !panes.some((p) => p.frame === f && p.hdu === h && p.part === "data"));
+  if (add.length === 0) {
+    say(`Everything in ${frameName(f)} is already open`);
+    return;
+  }
+  stopBlink(false);
+  const first = panes.length;
+  for (const h of add) panes.push(createPane(f, h, "data"));
+  focus = panes[first];
+  if (layout === "single") layout = panes.length > 2 ? "grid" : "side";
+  renderAll();
+}
+
+/** A pane for a frame on its current extension (its data, where it has
+ *  any, rather than a bare header). */
+function framePane(f: Frame): Pane {
+  let { hdu, part } = normalize(f, f.hdu, f.part);
+  if (part === "header" && !f.composite) {
+    const d = f.file.hdus.find(hasData);
+    if (d) {
+      hdu = d.index;
+      part = "data";
+    }
+  }
+  return createPane(f, hdu, part);
+}
+
+/** One pane per frame (the tab strip's frames, each on its extension). */
+function showAllFrames(): void {
+  stopBlink(false);
+  const cur = focus?.frame ?? null;
+  for (const p of panes) p.table?.destroy();
+  panes.length = 0;
+  for (const f of frames) {
+    if (f.hiddenBy) continue;
+    panes.push(framePane(f));
+  }
+  focus = panes.find((p) => p.frame === cur) ?? panes[0] ?? null;
+  layout = panes.length > 1 ? "grid" : "single";
+  renderAll();
+}
+
+function closePane(p: Pane): void {
+  if (panes.length < 2) return;
+  const i = panes.indexOf(p);
+  if (i < 0) return;
+  p.table?.destroy();
+  p.root.remove();
+  panes.splice(i, 1);
+  if (focus === p) focus = panes[Math.min(i, panes.length - 1)];
+  if (panes.length === 1) {
+    stopBlink(false);
+    layout = "single";
+  }
+  renderAll();
+}
+
+/** ⌘W: the focused pane when there are several, else its frame. */
+function closeFocused(): void {
+  if (!focus) return;
+  if (panes.length > 1) closePane(focus);
+  else void closeFrame(focus.frame);
+}
+
+function cyclePane(dir: number): void {
+  if (panes.length < 2 || !focus) return;
+  stopBlink(false);
+  const i = panes.indexOf(focus);
+  setFocus(panes[(i + dir + panes.length) % panes.length]);
+}
+
+function setLayout(l: PaneLayout): void {
+  stopBlink(false);
+  layoutBeforeBlink = null;
+  layout = l;
+  // A multi-pane layout with one pane would look like nothing happened:
+  // give the frames that aren't on screen their own panes, in tab order.
+  if (l !== "single" && panes.length === 1) {
+    for (const f of frames) {
+      if (panes.length >= OPEN_PANES_MAX) break;
+      if (f.hiddenBy || panes.some((p) => p.frame === f)) continue;
+      panes.push(framePane(f));
+    }
+  }
+  renderAll();
+}
+
+function imagePanes(): Pane[] {
+  return panes.filter((p) => paneView(p) !== null);
+}
+
+/** Stop blinking; `restore` returns to the layout from before it started. */
+function stopBlink(restore: boolean): void {
+  if (blinkTimer === undefined) return;
+  clearInterval(blinkTimer);
+  blinkTimer = undefined;
+  if (restore && layoutBeforeBlink) layout = layoutBeforeBlink;
+  layoutBeforeBlink = null;
+}
+
+/** B: cycle the image panes one at a time (Single layout while it runs). */
+function toggleBlink(): void {
+  if (blinkTimer !== undefined) {
+    stopBlink(true);
+    renderAll();
+    return;
+  }
+  const imgs = imagePanes();
+  if (imgs.length < 2) {
+    say("Blink needs two image panes: open another image with + on its tab");
+    return;
+  }
+  layoutBeforeBlink = layout;
+  layout = "single";
+  if (!focus || !imgs.includes(focus)) setFocus(imgs[0]);
+  blinkTimer = window.setInterval(() => {
+    const list = imagePanes();
+    if (list.length < 2) {
+      stopBlink(true);
+      renderAll();
+      return;
+    }
+    const i = focus ? list.indexOf(focus) : -1;
+    setFocus(list[(i + 1) % list.length]);
+  }, BLINK_MS);
+  renderAll();
+}
+
+function fitFocused(): void {
+  focusView()?.viewer?.fit();
+}
+
+// ---- frames -----------------------------------------------------------------
+
+function frameForPath(path: string): Frame | undefined {
+  return frames.find((f) => f.file.path === path && !f.composite);
+}
+
+/** Open one file in a new pane (`where: "tab"`: as a tab only). A file
+ *  that's already open takes focus instead. True if it opened a new frame. */
+async function openPath(path: string, where: "new" | "tab" = "new"): Promise<boolean> {
+  const existing = frameForPath(path);
+  if (existing) {
+    const shown = panes.find((p) => p.frame === existing);
+    if (shown) setFocus(shown);
+    else show(existing, existing.hdu, existing.part, "new");
+    return false;
+  }
+  try {
+    const msg = `Opening ${path}…`;
+    say(msg);
+    await addFrame(await openFits(path), where);
+    // Keep the message until the new frame's image is on screen.
+    const v = where === "new" ? focusView() : null;
+    const loading = v ? pendingLoads.get(v) : undefined;
+    if (loading) await loading;
+    if (ui.msg.textContent === msg) say("");
+    return true;
+  } catch (err) {
+    say(`Failed to open ${path}: ${String(err)}`, true);
+    return false;
+  }
+}
+
+/** Batches open one after another, so two requests for the same file can't
+ *  race past the already-open check. */
+let openQueue: Promise<void> = Promise.resolve();
+
+/** Open files from one gesture (dialog, Finder, command line): each in its
+ *  own pane, so nothing on screen is replaced. Three or more tile as a
+ *  grid; more than OPEN_PANES_MAX open as tabs behind the first. */
+function openPaths(paths: string[]): Promise<void> {
+  openQueue = openQueue.then(() => openBatch(paths));
+  return openQueue;
+}
+
+async function openBatch(paths: string[]): Promise<void> {
+  const uniq = [...new Set(paths)];
+  const fresh = uniq.filter((p) => !frameForPath(p)).length;
+  const tabsOnly = fresh > OPEN_PANES_MAX;
+  // Single with several panes is the user's choice (one at a time): keep it.
+  const keepSingle = layout === "single" && panes.length > 1;
+  let opened = 0;
+  for (const path of uniq) {
+    if (await openPath(path, tabsOnly && opened > 0 ? "tab" : "new")) opened++;
+  }
+  if (tabsOnly && opened > 1) {
+    say(`Opened ${opened} files as tabs. View ▸ Show All Frames as Panes (⇧⌘A) tiles them.`);
+  } else if (opened >= 3 && !keepSingle && layout !== "grid") {
+    layout = "grid";
+    renderAll();
+  }
+}
+
+async function openViaDialog(): Promise<void> {
+  await openPaths(await pickFitsFiles());
+}
+
+/** Add a frame for an open file (real or derived), or with `rgb` an RGB
+ *  composite drawn on that (reference band's) file. `where`: a new pane
+ *  (opening never replaces what's on screen), the focused pane (a composite
+ *  takes its bands' place), or a tab only. */
+async function addFrame(
+  file: FileSummary,
+  where: "new" | "focus" | "tab",
+  rgb?: { composite: RgbState<Frame>; hdu: number },
+): Promise<void> {
+  // JWST-style files have an empty primary: start on the first image with
+  // pixels (usually SCI), else the first table, else the primary header.
+  const first = file.hdus.find(isViewableImage) ?? file.hdus.find(isTableHdu);
+  const hdu = rgb ? rgb.hdu : first?.index ?? 0;
+  const frame: Frame = {
+    file,
+    hdu,
+    part: hasData(file.hdus[hdu]) || rgb ? "data" : "header",
+    views: new Map(),
+    composite: rgb?.composite ?? null,
+    hiddenBy: null,
+  };
+  if (rgb) await carryBandRegions(frame, rgb.composite, rgb.hdu);
+  frames.push(frame);
+  if (where === "tab") renderAll();
+  else show(frame, frame.hdu, frame.part, where);
+}
+
+/** Paint the bands' region layers onto a new composite as copies
+ *  ("F444W · sources.reg"); edits don't flow back. A band on the reference
+ *  grid carries its pixel regions 1:1; a reprojected band's go through the
+ *  sky. */
+async function carryBandRegions(frame: Frame, comp: RgbState<Frame>, refHdu: number): Promise<void> {
+  const view = viewFor(frame, refHdu);
+  const carried: PixelRegion[] = [];
+  const ref = { nx: comp.nx, ny: comp.ny, wcs: comp.wcs };
+  for (const b of comp.bands) {
+    b.frame.hiddenBy = frame;
+    const bv = b.frame.views.get(b.hdu);
+    if (!bv || bv.regionLayers.length === 0) continue;
+    const regs = bv.viewer ? structuredClone(bv.viewer.getRegions()) : bv.pendingRegions ?? [];
+    const m = gridMapFor(ref, b);
+    const sameGrid = typeof m !== "string" && m.identity;
+    for (const l of bv.regionLayers) {
+      const copy = newLayer(`${b.label} · ${l.name}`, null);
+      copy.visible = l.visible;
+      copy.warnings = l.warnings;
+      view.regionLayers.push(copy);
+      const mine = regs.filter((r) => r.layer === l.id);
+      if (sameGrid) {
+        for (const r of mine) carried.push({ ...structuredClone(r), layer: copy.id });
+        continue;
+      }
+      try {
+        const plain = mine.map(({ layer: _l, ...r }) => r as PixelRegion);
+        const res = await transferRegions(b.path, b.hdu, frame.file.path, refHdu, plain);
+        copy.warnings = [...copy.warnings, ...res.warnings];
+        for (const r of res.regions) carried.push({ ...r, layer: copy.id });
+      } catch (err) {
+        copy.warnings = [...copy.warnings, `couldn't reproject from ${b.label}: ${String(err)}`];
+      }
+    }
+  }
+  if (view.regionLayers.length > 0) {
+    view.pendingRegions = carried;
+    view.activeLayer = view.regionLayers[0].id;
+  }
+}
+
+/** Open a crossmatch result as a frame: a synthetic one-table file the
+ *  backend serves under its derived path. */
+async function openDerivedFrame(sum: XmatchSummary): Promise<void> {
+  derivedNames.set(sum.path, sum.name);
+  const hdu: HduInfo = {
+    index: 0,
+    kind: "bin_table",
+    name: sum.name,
+    bitpix: 8,
+    shape: [],
+    header_offset: 0,
+    data_offset: 0,
+    data_len: 0,
+    ncards: 0,
+    nrows: sum.nrows,
+    ncols: sum.columns.length,
+  };
+  await addFrame({ path: sum.path, size: 0, hdus: [hdu], open_ms: 0 }, "new");
+}
+
+async function closeFrame(f: Frame): Promise<void> {
+  if (f.hiddenBy) {
+    say("This band belongs to an RGB composite: close the composite first (or untick the band in its panel)");
+    return;
+  }
+  tabs.hidePopover();
+  const i = frames.indexOf(f);
+  if (i < 0) return;
+  // Its panes go; the others stay as they are.
+  for (const p of panes.filter((x) => x.frame === f)) {
+    p.table?.destroy();
+    p.root.remove();
+    panes.splice(panes.indexOf(p), 1);
+    if (focus === p) focus = null;
+  }
+  for (const v of f.views.values()) {
+    if (pinnedView === v) setPinned(null);
+    v.viewer?.destroy();
+    v.viewer = null;
+  }
+  if (overlay?.frame === f) clearOverlay();
+  if (f.composite) {
+    // The composite shares its reference band's file: un-fold the bands and
+    // leave every file open.
+    for (const g of frames) if (g.hiddenBy === f) g.hiddenBy = null;
+  } else {
+    try {
+      await closeFits(f.file.path);
+    } catch {
+      // Best effort; the frame is gone from the UI regardless.
+    }
+    for (const k of [...columnsCache.keys()]) if (k.startsWith(`${f.file.path}#`)) columnsCache.delete(k);
+  }
+  frames.splice(i, 1);
+  if (histLoadedFor?.startsWith(`${f.file.path}#`)) histLoadedFor = null;
+  if (!focus) focus = panes[0] ?? null;
+  if (panes.length === 0) {
+    const g = frames.find((x) => !x.hiddenBy);
+    if (g) {
+      const n = normalize(g, g.hdu, g.part);
+      panes.push(createPane(g, n.hdu, n.part));
+      focus = panes[0];
+    }
+  }
+  if (panes.length <= 1) {
+    stopBlink(false);
+    layout = "single";
+  }
+  if (frames.length === 0) hist.clear();
+  renderAll();
+}
+
+/** Rebuild `frames` from top-level frames in order, each composite followed
+ *  by its band frames (band order). */
+function syncFrameOrder(units: Frame[]): void {
+  const flat: Frame[] = [];
+  for (const u of units) {
+    flat.push(u);
+    if (u.composite) for (const b of u.composite.bands) flat.push(b.frame);
+  }
+  for (const x of frames) if (!flat.includes(x)) flat.push(x); // defensive
+  frames.splice(0, frames.length, ...flat);
+}
+
+/** Move `f` before/after `target` (same level). Band tabs reorder the
+ *  composite's bands, which re-spreads the rainbow unless weights were
+ *  hand-edited. */
+function reorderFrame(f: Frame, target: Frame, after: boolean): void {
+  if (f === target || f.hiddenBy !== target.hiddenBy) return;
+  const comp = f.hiddenBy;
+  if (comp?.composite) {
+    const bands = comp.composite.bands;
+    const from = bands.findIndex((b) => b.frame === f);
+    const ti = bands.findIndex((b) => b.frame === target);
+    if (from < 0 || ti < 0) return;
+    // Index after removing `from`, so the drop side stays right either way.
+    moveRgbBand(comp.composite, from, (ti > from ? ti - 1 : ti) + (after ? 1 : 0));
+    syncFrameOrder(frames.filter((x) => !x.hiddenBy));
+    pushComposite(comp, true);
+  } else {
+    const units = frames.filter((x) => !x.hiddenBy);
+    units.splice(units.indexOf(f), 1);
+    units.splice(units.indexOf(target) + (after ? 1 : 0), 0, f);
+    syncFrameOrder(units);
+  }
+  renderAll();
+}
+
+// ---- frame tabs ---------------------------------------------------------------
+
+/** Where a tab dragged out of the strip would land: shown in a pane, in a
+ *  new pane right after one, or in a new pane at the end (the grid's slot). */
+type DropTarget = { kind: "replace" | "after"; pane: Pane } | { kind: "end" };
+
+/** The grid's "New pane" slot is on screen (while a tab is dragged over the
+ *  panes in Grid layout). */
+let ghostOn = false;
+
+function within(r: DOMRect, x: number, y: number): boolean {
+  return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+function setGhost(on: boolean): void {
+  if (ghostOn === on) return;
+  ghostOn = on;
+  renderPanes();
+}
+
+/** The drop target under a point. New panes come from a pane's right edge
+ *  (Side by side, Single), its bottom edge (Stacked), or the grid's slot at
+ *  the end (Grid: inserting mid-grid would reflow every pane after it). */
+function dropTargetAt(x: number, y: number): DropTarget | null {
+  if (ghostOn && within(ui.ghost.getBoundingClientRect(), x, y)) return { kind: "end" };
+  for (const p of visiblePanes()) {
+    const r = p.root.getBoundingClientRect();
+    if (!within(r, x, y)) continue;
+    if (layout === "grid") return { kind: "replace", pane: p };
+    const edge = layout === "stack" ? y > r.top + r.height * 0.62 : x > r.left + r.width * 0.62;
+    return { kind: edge ? "after" : "replace", pane: p };
+  }
+  return null;
+}
+
+function clearDropMarks(): void {
+  for (const p of panes) {
+    p.root.classList.remove("dz-new", "dz-below", "dz-replace");
+    delete p.root.dataset.dz;
+  }
+  ui.ghost.classList.remove("hot");
+}
+
+const tabsHost: FrameTabsHost<Frame> = {
+  items: () => {
+    const out: TabItem<Frame>[] = [];
+    const add = (f: Frame, nested: boolean): void => {
+      const n = normalize(f, f.hdu, f.part);
+      const shown = panes.filter((p) => p.frame === f).map((p) => panes.indexOf(p) + 1);
+      out.push({
+        frame: f,
+        name: frameName(f),
+        tip: frameTip(f),
+        icon: kindIcon(f, kindOf(f, n.hdu, n.part)),
+        ext: partLabel(f, n.hdu, n.part),
+        panes: panes.length > 1 ? shown : [],
+        active: focus?.frame === f,
+        nested,
+        expanded: f.composite ? f.composite.expanded : null,
+        closeTip: f.composite ? "Close the composite (its band frames come back)" : `Close ${frameName(f)}`,
+      });
+    };
+    for (const f of frames) {
+      if (f.hiddenBy) continue;
+      add(f, false);
+      if (f.composite?.expanded) for (const b of f.composite.bands) add(b.frame, true);
+    }
+    return out;
+  },
+  exts: (f) => {
+    const shownPart = (hdu: number): Part | null => (focus?.frame === f && focus.hdu === hdu ? focus.part : null);
+    if (f.composite) {
+      return [
+        { hdu: f.hdu, label: "composite", detail: `${f.composite.nx}×${f.composite.ny}`, icon: "rgb", hasData: true, hasHeader: false, shown: shownPart(f.hdu) },
+      ];
+    }
+    const derived = isDerivedPath(f.file.path);
+    return f.file.hdus.map((h): ExtRow => {
+      const img = isViewableImage(h);
+      const tbl = isTableHdu(h);
+      return {
+        hdu: h.index,
+        label: derived ? "result" : `${h.index} ${h.name || (h.index === 0 ? "PRIMARY" : "(unnamed)")}`,
+        detail: tbl ? `${(h.nrows ?? 0).toLocaleString()} rows` : img ? h.shape.slice(0, 2).join("×") : "no data",
+        icon: img ? "image" : tbl ? (derived ? "xmatch" : "table") : "nodata",
+        hasData: img || tbl,
+        hasHeader: !derived,
+        shown: shownPart(h.index),
+      };
+    });
+  },
+  focusedPane: () => (focus ? panes.indexOf(focus) + 1 : 1),
+  activate: (f) => show(f, f.hdu, f.part, "focus"),
+  openNew: (f) => show(f, f.hdu, f.part, "new"),
+  close: (f) => void closeFrame(f),
+  toggleExpand: (f) => {
+    if (!f.composite) return;
+    f.composite.expanded = !f.composite.expanded;
+    renderAll();
+  },
+  canReorder: (f, target) => f.hiddenBy === target.hiddenBy,
+  reorder: (f, target, after) => reorderFrame(f, target, after),
+  showExt: (f, hdu, part) => show(f, hdu, part, "focus"),
+  openExtNew: (f, hdu, part) => show(f, hdu, part, "new"),
+  openAll: (f) => openAll(f),
+  newRgb: () => void openRgbDialog(),
+  newXmatch: () => void openMatchPanel(),
+  dragOver: (_f, x, y) => {
+    clearDropMarks();
+    if (layout === "grid" && panes.length > 0) setGhost(within(ui.panes.getBoundingClientRect(), x, y));
+    const t = dropTargetAt(x, y);
+    if (!t) return false;
+    if (t.kind === "end") {
+      ui.ghost.classList.add("hot");
+    } else {
+      t.pane.root.classList.add(t.kind === "replace" ? "dz-replace" : layout === "stack" ? "dz-below" : "dz-new");
+      t.pane.root.dataset.dz = t.kind === "replace" ? "Show here" : "New pane";
+    }
+    return true;
+  },
+  drop: (f, x, y) => {
+    const t = dropTargetAt(x, y);
+    clearDropMarks();
+    ghostOn = false; // show() re-renders the panes without the slot
+    if (!t) renderPanes();
+    else if (t.kind === "end") show(f, f.hdu, f.part, "new");
+    else if (t.kind === "after") show(f, f.hdu, f.part, "new", panes.indexOf(t.pane) + 1);
+    else show(f, f.hdu, f.part, t.pane);
+  },
+  dragEnd: () => {
+    clearDropMarks();
+    setGhost(false);
+  },
+};
+
+// ---- catalog ↔ image linking --------------------------------------------------
+
+/** The focused pane's table, if it shows one. */
+function focusTable(): { pane: Pane; frame: Frame; hdu: number; key: string } | null {
+  if (!focus || paneKind(focus) !== "table") return null;
+  return { pane: focus, frame: focus.frame, hdu: focus.hdu, key: tableKey(focus.frame.file.path, focus.hdu) };
+}
+
+/** RA/Dec and X/Y column indices for a table: its manual pick, else by name. */
+function positionColumns(
+  columns: TableColumn[],
+  key: string,
+): { raCol: number | null; decCol: number | null; xCol: number | null; yCol: number | null } {
+  const o = posOverrides.get(key);
+  if (o?.kind === "sky") return { raCol: o.raCol, decCol: o.decCol, xCol: null, yCol: null };
+  if (o?.kind === "pixel") return { raCol: null, decCol: null, xCol: o.xCol, yCol: o.yCol };
+  return {
+    raCol: findColIndex(columns, RA_NAMES),
+    decCol: findColIndex(columns, DEC_NAMES),
+    xCol: findColIndex(columns, X_NAMES),
+    yCol: findColIndex(columns, Y_NAMES),
+  };
+}
+
+/** A row was clicked: centre every visible image pane on the source and mark
+ *  it. With no image on screen, the table's own file's image opens beside it. */
+async function locateRow(pane: Pane, cells: TableCell[], columns: TableColumn[]): Promise<void> {
+  const key = tableKey(pane.frame.file.path, pane.hdu);
+  const pos = rowPosition(cells, columns, posOverrides.get(key) ?? null);
+  if (!pos) {
+    say(posOverrides.has(key) ? "the picked position columns aren't numeric for this row" : "no RA/Dec or X/Y columns found in this table (pick them in Positions)");
+    return;
+  }
+  const views = (list: Pane[]): ImageView[] => list.map(paneView).filter((v): v is ImageView => v !== null);
+  // The images on screen; else (Single layout) the open image panes, so
+  // switching to one shows the source.
+  let targets = views(visiblePanes());
+  if (targets.length === 0) targets = views(panes);
+  if (targets.length === 0) {
+    const img = defaultImageHdu(pane.frame);
+    if (img === null) {
+      say("Open an image to locate this source on");
+      return;
+    }
+    show(pane.frame, img, "data", "new");
+    setFocus(pane);
+    const v = viewFor(pane.frame, img);
+    await ensureViewer(v);
+    targets = [v];
+  }
+  let hit = 0;
+  for (const v of targets) {
+    await ensureViewer(v);
+    if (!v.viewer) continue;
+    let x: number;
+    let y: number;
+    if (pos.kind === "pixel") {
+      // Catalog pixels are FITS 1-based and only mean something on their own
+      // file's grid.
+      if (v.frame.file.path !== pane.frame.file.path) continue;
+      x = pos.x - 1;
+      y = pos.y - 1;
+    } else {
+      try {
+        const r = await resolveCoord(v.frame.file.path, v.hdu, `${pos.ra} ${pos.dec}`);
+        x = r.x;
+        y = r.y;
+      } catch {
+        continue; // no WCS on this image
+      }
+    }
+    v.viewer.centerOn(x, y);
+    v.viewer.setMarker(x, y);
+    hit++;
+  }
+  if (hit === 0) {
+    say(pos.kind === "pixel" ? "X/Y positions only locate on this file's own image" : "none of the image panes has a WCS to locate this source");
+  }
+}
+
+/** Draw a table's sources on every image (Positions ▸ On images). */
+async function startOverlay(f: Frame, hdu: number): Promise<void> {
+  const key = tableKey(f.file.path, hdu);
+  let columns: TableColumn[];
+  try {
+    columns = await columnsOf(f.file.path, hdu);
+  } catch (err) {
+    say(`overlay failed: ${String(err)}`, true);
+    return;
+  }
+  const { raCol, decCol, xCol, yCol } = positionColumns(columns, key);
+  const sky = raCol !== null && decCol !== null ? [raCol, decCol] : null;
+  const pix = xCol !== null && yCol !== null ? [xCol, yCol] : null;
+  if (!sky && !pix) {
+    say("no RA/Dec or X/Y columns found in this table (pick them in Positions)");
+    return;
+  }
+  const o: Overlay = { frame: f, hdu, ra: null, dec: null, xs: null, ys: null, total: 0 };
+  try {
+    if (sky) [o.ra, o.dec] = await tableColumnsF64(f.file.path, hdu, sky);
+    if (pix) [o.xs, o.ys] = await tableColumnsF64(f.file.path, hdu, pix);
+  } catch (err) {
+    say(`overlay failed: ${String(err)}`, true);
+    return;
+  }
+  o.total = o.ra?.length ?? o.xs?.length ?? 0;
+  clearOverlay();
+  overlay = o;
+  let n = 0;
+  for (const v of liveViews()) if (applyOverlayTo(v)) n++;
+  say(
+    n > 0
+      ? `${o.total.toLocaleString()} sources drawn on ${n} image${n === 1 ? "" : "s"}; click a marker (Pan tool) to find its row`
+      : `${o.total.toLocaleString()} sources will be drawn on images as they open`,
+  );
+  renderInspector();
+  syncMenu();
+}
+
+/** Draw the overlay on one view (sky through its WCS; X/Y on the catalog's
+ *  own file's grid). True if any source landed. */
+function applyOverlayTo(view: ImageView): boolean {
+  if (!overlay || !view.viewer) return false;
+  const o = overlay;
+  const own = view.frame.file.path === o.frame.file.path;
+  const proj = projectRows(view.wcs, o.ra, o.dec, own ? o.xs : null, own ? o.ys : null);
+  if (!proj) {
+    view.viewer.setSourceMarkers(null);
+    view.sourceFrom = null;
+    return false;
+  }
+  view.viewer.setSourceMarkers(proj.pts, proj.rows);
+  view.sourceFrom = { frame: o.frame, tableHdu: o.hdu };
   return true;
 }
 
-// ---- frame Viewer lifecycle ----------------------------------------------
-
-/** Build the per-frame Viewer callbacks (they close over `frame`). Readout is
- *  updated by whichever frame the cursor is over (natural in grid mode);
- *  toolbar-driving callbacks only fire for the active frame. */
-function makeViewer(frame: Frame): Viewer {
-  return new Viewer(frame.cell, {
-    onReadout: (info) => {
-      // A pinned readout belongs to its frame: other frames' hovers (grid
-      // mode) don't overwrite it.
-      if (pinnedFrame && frame !== pinnedFrame) return;
-      // Plain ASCII "-" for every minus sign (copy-paste into code/catalogs).
-      must<HTMLElement>("readout").textContent = asciiMinus(
-        info.x === null
-          ? ""
-          : `x ${info.x}  y ${info.y}  ${info.value}${info.sky ? `  ${info.sky}` : ""}`,
-      );
-    },
-    onPin: (pinned) => {
-      if (!pinned && pinnedFrame !== frame) return;
-      if (pinned && pinnedFrame && pinnedFrame !== frame) pinnedFrame.viewer?.escape();
-      pinnedFrame = pinned ? frame : null;
-      const r = must<HTMLElement>("readout");
-      r.classList.toggle("pinned", pinned);
-      r.title = pinned ? "Pinned readout — select to copy; Esc to release" : "";
-    },
-    onLimits: (lo, hi) => {
-      if (frame !== activeFrame()) return;
-      showLimits(lo, hi);
-      histPanel?.setLimits(lo, hi);
-    },
-    onContrastBias: (bias, contrast) => {
-      if (frame !== activeFrame()) return;
-      const isDefault = Math.abs(bias - 0.5) < 1e-3 && Math.abs(contrast - 1) < 1e-3;
-      must<HTMLElement>("cb-label").textContent = `bias ${bias.toFixed(2)} · contrast ${contrast.toFixed(2)}`;
-      must<HTMLElement>("cb-reset").style.visibility = isDefault ? "hidden" : "";
-    },
-    onRegionPick: (desc) => {
-      if (frame !== activeFrame()) return;
-      must<HTMLElement>("region-info").textContent = desc ?? "";
-      if (must<HTMLElement>("region-panel").style.display !== "none") regionProps?.sync();
-      syncRegionTools();
-    },
-    onRegionsChanged: () => {
-      if (frame !== activeFrame()) return;
-      renderRegionPanel();
-      syncRegionTools();
-    },
-    drawLayer: () => drawLayerFor(frame),
-    onCameraChange: (cx, cy, scale) => mirrorCameraFrom(frame, cx, cy, scale),
-    onSourcePick: (row) => void locateSourceRow(frame, row),
-  });
-}
-
-/** Broadcast one frame's camera to every other frame under the active lock
- *  mode. No-op when unlocked. setCamera does not re-emit onCameraChange, so
- *  this doesn't recurse. */
-function mirrorCameraFrom(src: Frame, cx: number, cy: number, scale: number): void {
-  if (lockMode === "none") return;
-  for (const f of frames) {
-    if (f !== src && f.viewer) applyLockedCamera(src, f, cx, cy, scale);
+function clearOverlay(): void {
+  overlay = null;
+  for (const v of allViews()) {
+    v.viewer?.setSourceMarkers(null);
+    v.sourceFrom = null;
   }
+  for (const p of panes) p.table?.clearHighlight();
 }
 
-/** Map a source camera (image-pixel center + device-px/image-px) onto `dst`.
- *  Under "wcs" lock, when both frames have a WCS, align by sky: the source
- *  center pixel → world → dst pixel, and match angular zoom via the plate-scale
- *  ratio. Otherwise (or if the point is off dst's sky) mirror raw pixels. */
-function applyLockedCamera(
-  src: Frame,
-  dst: Frame,
-  cx: number,
-  cy: number,
-  scale: number,
-): void {
-  if (!dst.viewer) return;
-  // WCS-align rotation is independent of the source: each frame renders
-  // north-up so pan/zoom directions match (pixel/none modes → axis-aligned).
-  dst.viewer.setRotation(alignRotation(dst));
-  if (lockMode === "wcs" && src.wcs && dst.wcs) {
-    const [ra, dec] = src.wcs.pixToWorld(cx, cy);
-    const p = dst.wcs.worldToPix(ra, dec);
-    if (p) {
-      const s = (scale * dst.wcs.pixScale()) / src.wcs.pixScale();
-      dst.viewer.setCamera(p[0], p[1], s);
-      return;
-    }
-  }
-  dst.viewer.setCamera(cx, cy, scale);
-}
-
-/** The view rotation (radians) that renders `frame` north-up, so that under
- *  WCS-align lock every frame shares one sky orientation and panning/zooming
- *  one does the same on the others. 0 unless in "wcs" mode with a WCS. */
-function alignRotation(frame: Frame): number {
-  if (lockMode !== "wcs" || !frame.wcs || !frame.viewer) return 0;
-  const c = frame.viewer.getCamera();
-  return northUpRotation(frame.wcs, c.cx, c.cy);
-}
-
-/** Angle to rotate the image so celestial north (+Dec) points up on screen,
- *  measured at the view-center pixel (near-constant across a TAN field). */
-function northUpRotation(wcs: Wcs, cx: number, cy: number): number {
-  const [ra, dec] = wcs.pixToWorld(cx, cy);
-  const eps = 1 / 3600; // 1 arcsec toward +Dec
-  const north = wcs.worldToPix(ra, dec + eps);
-  if (!north) return 0;
-  const nx = north[0] - cx;
-  const ny = north[1] - cy;
-  if (nx === 0 && ny === 0) return 0;
-  // Image y is up; the shader rotates CCW. North currently points along
-  // atan2(ny, nx); rotate by (90° − that) to bring it to straight up.
-  return Math.PI / 2 - Math.atan2(ny, nx);
-}
-
-/** Bind a frame's viewer to the image HDU it should show (image or clear).
- *  In split mode this is the file's linked image even when the sidebar points
- *  at the table HDU; otherwise it's the selected HDU when that's an image. */
-async function loadFrameImage(frame: Frame): Promise<void> {
-  if (!frame.viewer) return;
-  const imgHdu = frameImageHdu(frame);
-  frame.viewerHdu = imgHdu;
-  if (imgHdu !== null) {
-    const hdu = frame.file.hdus[imgHdu];
-    frame.viewer.setTool(frame === activeFrame() ? regionTool : "pan");
-    frame.viewer.setCreateShape(createShape);
-    if (frame.composite) {
-      const c = frame.composite;
-      const { sources, display } = compositeDraw(c);
-      frame.viewer.setComposite(sources, { path: frame.file.path, hdu: imgHdu, nx: c.nx, ny: c.ny, wcs: c.wcs });
-      frame.viewer.setCompositeDisplay(display);
-    } else {
-      await frame.viewer.setImage(frame.file.path, imgHdu, hdu.shape[0], hdu.shape[1]);
-    }
-    await loadFrameWcs(frame);
-    await applyRegionsFor(frame);
-    await restoreSavedView(frame);
-    // Under camera-lock, a freshly shown frame adopts the shared camera (and
-    // WCS-align rotation). setImage reset rotation to 0, so re-apply it here.
-    if (lockMode !== "none") {
-      const other = frames.find((f) => f !== frame && f.viewer);
-      if (other) {
-        const c = other.viewer!.getCamera();
-        applyLockedCamera(other, frame, c.cx, c.cy, c.scale);
-      } else {
-        frame.viewer.setRotation(alignRotation(frame));
-      }
-    }
+function toggleOverlay(): void {
+  const t = focusTable();
+  if (!t) return;
+  if (overlay && overlay.frame === t.frame && overlay.hdu === t.hdu) {
+    clearOverlay();
+    say("sources removed from the images");
+    renderInspector();
+    syncMenu();
   } else {
-    frame.wcs = null;
-    frame.viewer.clear();
+    void startOverlay(t.frame, t.hdu);
   }
 }
 
-/** Fetch and cache the WCS of the image HDU the viewer shows (for lock +
- *  overlay). Keyed off viewerHdu, which loadFrameImage sets before calling. */
-async function loadFrameWcs(frame: Frame): Promise<void> {
-  frame.wcs = null;
-  const hdu = frame.viewerHdu;
-  if (hdu === null) return;
+/** A source marker was clicked: find its row in every pane showing that
+ *  table, opening one beside the image if none does. Focus stays put. */
+async function locateSourceRow(view: ImageView, row: number): Promise<void> {
+  const origin = view.sourceFrom;
+  if (!origin) return;
+  let shown = panes.filter((p) => p.frame === origin.frame && p.hdu === origin.tableHdu && p.part === "data");
+  if (shown.length === 0) {
+    const back = focus;
+    show(origin.frame, origin.tableHdu, "data", "new");
+    if (back) setFocus(back);
+    shown = panes.filter((p) => p.frame === origin.frame && p.hdu === origin.tableHdu && p.part === "data");
+  }
+  for (const p of shown) {
+    await p.tableReady;
+    await p.table?.revealRow(row);
+  }
+}
+
+// ---- find by coordinate (tables) -----------------------------------------------
+
+let findShape: "circle" | "box" = "circle";
+
+/** Find catalog rows near the Go to coordinate. "filter" keeps the rows in
+ *  the region, nearest first; "nearest" reveals the closest row. Either way
+ *  the coordinate is marked on the visible images. */
+async function probeCoordinate(mode: "nearest" | "filter"): Promise<void> {
+  const t = focusTable();
+  const query = ui.goto.value.trim();
+  if (!t?.pane.table) return;
+  if (!query) {
+    ui.goto.classList.add("goto-error");
+    say("Type a coordinate in Go to first, e.g. 00:14:21.0 -30:23:48");
+    ui.goto.focus();
+    return;
+  }
+  const radius = Number(ui.findRadius.value);
+  if (!Number.isFinite(radius) || radius <= 0) {
+    say("the find radius must be a positive number of arcsec", true);
+    return;
+  }
   try {
-    const params = await getWcs(frame.file.path, hdu);
-    // Ignore a stale result if the frame switched HDUs during the fetch.
-    if (params && frame.viewerHdu === hdu) frame.wcs = new Wcs(params);
-  } catch {
-    // No WCS is a normal case; lock/overlay fall back to pixel space.
-  }
-}
-
-/** Create the frame's Viewer (and load its image) the first time it's shown. */
-async function ensureViewer(frame: Frame): Promise<void> {
-  if (frame.viewer) return;
-  frame.viewer = makeViewer(frame);
-  await loadFrameImage(frame);
-}
-
-/** Sync the image toolbar controls to a frame's current viewer state. */
-function syncToolbar(frame: Frame): void {
-  const v = frame.viewer;
-  if (!v) return;
-  must<HTMLSelectElement>("colormap-select").value = v.getColormap();
-  drawColorbar(v.getColormap());
-  must<HTMLSelectElement>("stretch-select").value = v.getStretch();
-  must<HTMLSelectElement>("scale-select").value = v.getScaleMode();
-  const [lo, hi] = v.getLimits();
-  showLimits(lo, hi);
-  histPanel?.setLimits(lo, hi);
-  syncRegionTools();
-  renderRegionPanel();
-  must<HTMLElement>("region-info").textContent = "";
-}
-
-/** Lay out the frame cells: single (only active visible) vs tiled grid. The
- *  grid is image-only — a catalog/header-only frame gets no tile (it has
- *  nothing to render), so the grid dims count image frames alone. */
-function applyGridLayout(): void {
-  const grid = must<HTMLElement>("frames-grid");
-  grid.classList.toggle("grid", gridMode);
-  // Tile order follows tab order (CSS order: no DOM moves, canvases stay put).
-  frames.forEach((f, i) => {
-    f.cell.style.order = String(i);
-  });
-  if (gridMode) {
-    let n = 0;
-    frames.forEach((f, i) => {
-      const show = isViewableImage(frameHdu(f)) && !isHidden(f);
-      // Inline display overrides the .grid .frame-cell rule for non-image
-      // frames; cleared again in single mode below.
-      f.cell.style.display = show ? "" : "none";
-      f.cell.classList.toggle("active", i === active && show);
-      if (show) {
-        n++;
-        void ensureViewer(f);
-      }
-    });
-    const cols = Math.ceil(Math.sqrt(Math.max(1, n)));
-    const rows = Math.ceil(Math.max(1, n) / cols);
-    grid.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
-    grid.style.gridTemplateRows = `repeat(${rows}, 1fr)`;
-  } else {
-    frames.forEach((f, i) => {
-      f.cell.style.display = ""; // let the CSS show only the .active cell
-      f.cell.classList.toggle("active", i === active);
-    });
-    grid.style.gridTemplateColumns = "";
-    grid.style.gridTemplateRows = "";
-  }
-}
-
-/** Make frame `i` active: sync layout, toolbar, sidebar, and shared panels.
- *  Does NOT reload the viewer image (state persists in the frame's Viewer). */
-async function setActive(i: number): Promise<void> {
-  if (i < 0 || i >= frames.length) return;
-  active = i;
-  const frame = frames[i];
-  // Reveal the active cell first so a first-time Viewer fits to real size,
-  // not the hidden (display:none, 0×0) size.
-  applyGridLayout();
-  await ensureViewer(frame);
-  // Reconcile the loaded image with the current mode (split may have toggled
-  // while this frame was inactive, changing which HDU the viewer should show).
-  if (frame.viewer && frame.viewerHdu !== frameImageHdu(frame)) await loadFrameImage(frame);
-  // Only the active frame is editable at a time.
-  for (const f of frames) f.viewer?.setTool(f === frame ? regionTool : "pan");
-  renderFrameBar();
-  renderHduList();
-  renderView();
-  syncToolbar(frame);
-  renderStatus();
-  frame.cards = await getHeader(frame.file.path, frame.selectedHdu);
-  renderCards();
-  ensureHistogram();
-  await ensureTable(frame);
-}
-
-async function selectHdu(index: number): Promise<void> {
-  const frame = activeFrame();
-  if (!frame) return;
-  const hdu = frame.file.hdus[index];
-  frame.selectedHdu = index;
-  // In split view the panes are file-level, so keep both showing; otherwise
-  // follow the selected HDU's kind.
-  if (!frameSplit(frame)) {
-    frame.tab = isViewableImage(hdu) ? "image" : isTableHdu(hdu) ? "table" : "header";
-  }
-  histLoadedFor = null; // HDU changed → histogram is stale
-  renderHduList();
-  renderView();
-
-  await ensureViewer(frame);
-  await loadFrameImage(frame); // shows the right image (or clears) for the mode
-  if (frame.viewerHdu === null) histPanel?.clear();
-  ensureHistogram();
-  await ensureTable(frame);
-  frame.cards = await getHeader(frame.file.path, index);
-  renderCards();
-}
-
-/** Toggle split (image + table side by side) for the active frame's file. */
-async function toggleSplit(): Promise<void> {
-  const frame = activeFrame();
-  if (!frame || !frameCanSplit(frame)) return;
-  splitMode = !splitMode;
-  if (splitMode && gridMode) gridMode = false; // exclusive with tiled grid
-  histLoadedFor = null;
-  applyGridLayout();
-  renderView();
-  await ensureViewer(frame);
-  await loadFrameImage(frame); // load the linked image (split on) or clear (off)
-  ensureHistogram();
-  await ensureTable(frame);
-  syncToolbar(frame);
-}
-
-function setTab(tab: ViewTab): void {
-  const frame = activeFrame();
-  if (!frame) return;
-  frame.tab = tab;
-  // Clicking a tab while split leaves split into that single pane.
-  if (frameSplit(frame)) {
-    void toggleSplit();
-    return;
-  }
-  renderView();
-}
-
-// ---- multi-frame controls -------------------------------------------------
-
-function cycleFrame(dir: number): void {
-  // Visible frames only (band frames of a collapsed composite are skipped).
-  const vis = frames.map((f, i): [Frame, number] => [f, i]).filter(([f]) => !isHidden(f));
-  if (vis.length === 0) return;
-  const pos = vis.findIndex(([, i]) => i === active);
-  const n = vis.length;
-  void setActive(vis[(pos + dir + n) % n][1]);
-}
-
-function imageFrameIndices(): number[] {
-  return frames
-    .map((f, i): [Frame, number] => [f, i])
-    .filter(([f]) => isViewableImage(frameHdu(f)) && !isHidden(f))
-    .map(([, i]) => i);
-}
-
-function stopBlink(): void {
-  if (blinkTimer !== undefined) {
-    clearInterval(blinkTimer);
-    blinkTimer = undefined;
-  }
-  renderFrameBar();
-}
-
-function toggleBlink(): void {
-  if (blinkTimer !== undefined) {
-    stopBlink();
-    return;
-  }
-  if (imageFrameIndices().length < 2) {
-    must<HTMLElement>("readout").textContent = "blink needs ≥2 image frames";
-    return;
-  }
-  // Blink is a single-view compare; drop grid mode if it's on.
-  if (gridMode) {
-    gridMode = false;
-    applyGridLayout();
-    renderView();
-  }
-  blinkTimer = window.setInterval(() => {
-    const imgs = imageFrameIndices();
-    if (imgs.length < 2) {
-      stopBlink();
+    const { ra, dec } = await parseCoord(query);
+    const columns = await columnsOf(t.frame.file.path, t.hdu);
+    const { raCol, decCol } = positionColumns(columns, t.key);
+    if (raCol === null || decCol === null) {
+      say("no RA/Dec columns found (pick them in Positions)");
       return;
     }
-    const pos = imgs.indexOf(active);
-    const next = imgs[(pos + 1) % imgs.length] ?? imgs[0];
-    void setActive(next);
-  }, BLINK_MS);
-  renderFrameBar();
-}
-
-function toggleGrid(): void {
-  gridMode = !gridMode;
-  if (gridMode) {
-    splitMode = false; // grid (multi-frame) and split (one file) are exclusive
-    stopBlink();
-    // Grid is image-focused. Put the active frame on the image tab if it can;
-    // otherwise jump to the first image frame so the tiled grid is visible
-    // (a catalog/header-only frame has no tile to show).
-    const frame = activeFrame();
-    if (frame && isViewableImage(frameHdu(frame))) {
-      frame.tab = "image";
-    } else {
-      const imgIdx = frames.findIndex((f) => isViewableImage(frameHdu(f)));
-      if (imgIdx >= 0) {
-        frames[imgIdx].tab = "image";
-        void setActive(imgIdx); // runs applyGridLayout + renderView + frame bar
-        return;
+    markSky(ra, dec);
+    if (mode === "filter") {
+      const what = findShape === "box" ? `in a ±${radius}″ box around` : `within ${radius}″ of`;
+      const n = await t.pane.table.setCone({ raCol, decCol, ra, dec, radiusArcsec: radius, shape: findShape, label: `${what} ${query}` });
+      ui.goto.classList.toggle("goto-error", n === 0);
+      say(`${n.toLocaleString()} row${n === 1 ? "" : "s"} ${what} ${query}, nearest first`);
+      syncFindPanel();
+      return;
+    }
+    const [ras, decs] = await tableColumnsF64(t.frame.file.path, t.hdu, [raCol, decCol]);
+    // One probe is a linear scan of chord distances: even 1M rows is ms.
+    const d2r = Math.PI / 180;
+    const qx = Math.cos(dec * d2r) * Math.cos(ra * d2r);
+    const qy = Math.cos(dec * d2r) * Math.sin(ra * d2r);
+    const qz = Math.sin(dec * d2r);
+    const chord = 2 * Math.sin(((radius / 3600) * d2r) / 2);
+    let bestRow = -1;
+    let bestD2 = Infinity;
+    let count = 0;
+    for (let i = 0; i < ras.length; i++) {
+      const r = ras[i];
+      const d = decs[i];
+      if (!Number.isFinite(r) || !Number.isFinite(d)) continue;
+      const cx = Math.cos(d * d2r) * Math.cos(r * d2r) - qx;
+      const cy = Math.cos(d * d2r) * Math.sin(r * d2r) - qy;
+      const cz = Math.sin(d * d2r) - qz;
+      const d2 = cx * cx + cy * cy + cz * cz;
+      if (d2 <= chord * chord) {
+        count++;
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          bestRow = i;
+        }
       }
     }
+    if (bestRow < 0) {
+      say(`no rows within ${radius}″ of ${query}`);
+      ui.goto.classList.add("goto-error");
+      return;
+    }
+    ui.goto.classList.remove("goto-error");
+    const sep = ((2 * Math.asin(Math.min(1, Math.sqrt(bestD2) / 2))) / d2r) * 3600;
+    await t.pane.table.revealRow(bestRow, true);
+    say(`${count.toLocaleString()} row${count === 1 ? "" : "s"} within ${radius}″; nearest is row ${bestRow} at ${sep.toFixed(3)}″`);
+  } catch (err) {
+    say(`find failed: ${String(err)}`, true);
+    ui.goto.classList.add("goto-error");
   }
-  applyGridLayout();
-  renderView();
-  renderFrameBar();
 }
 
-/** Cycle the Lock button: none → WCS (sky-aligned) → pixel (raw) → none.
- *  On engaging, snap the other frames to the active frame immediately. */
-function cycleLock(): void {
-  lockMode = lockMode === "none" ? "wcs" : lockMode === "wcs" ? "pixel" : "none";
-  const frame = activeFrame();
-  if (lockMode !== "none" && frame?.viewer) {
-    // Orient the active frame first (north-up in wcs mode, axis-aligned else),
-    // then broadcast its camera + each frame's own alignment to the rest.
-    frame.viewer.setRotation(alignRotation(frame));
-    const c = frame.viewer.getCamera();
-    mirrorCameraFrom(frame, c.cx, c.cy, c.scale);
-  } else {
-    // Unlocked: every frame returns to axis-aligned.
-    for (const f of frames) f.viewer?.setRotation(0);
+/** Drop the goto crosshair at a sky position on every visible image. */
+function markSky(ra: number, dec: number): void {
+  for (const p of visiblePanes()) {
+    const v = paneView(p);
+    const px = v?.wcs?.worldToPix(ra, dec);
+    if (v?.viewer && px) v.viewer.setMarker(px[0], px[1]);
   }
-  renderFrameBar();
 }
 
-// ---- RGB composites ---------------------------------------------------------
+/** Go to (bottom dock, Enter): centre the focused image on a coordinate, or
+ *  with a table focused, filter it to the region around it. */
+function gotoCoordinate(): void {
+  const query = ui.goto.value.trim();
+  if (!query || !focus) return;
+  const kind = paneKind(focus);
+  if (kind === "table") {
+    void probeCoordinate("filter");
+    return;
+  }
+  const v = focusView();
+  if (!v) {
+    say("Go to works on an image or a table pane");
+    return;
+  }
+  resolveCoord(v.frame.file.path, v.hdu, query)
+    .then((r) => {
+      ui.goto.classList.remove("goto-error");
+      v.viewer?.centerOn(r.x, r.y);
+      v.viewer?.setMarker(r.x, r.y);
+    })
+    .catch((err: unknown) => {
+      ui.goto.classList.add("goto-error");
+      say(String(err), true);
+    });
+}
 
-/** Re-derive what a composite draws after a panel change. Structural changes
- *  (band set / mode / channel roles) swap the viewer's sources; the rest is
- *  uniforms only — one frame, no refetch. */
-function pushComposite(frame: Frame, structural: boolean): void {
-  const c = frame.composite;
-  if (!c || !frame.viewer) return;
+// ---- export -----------------------------------------------------------------
+
+/** Export options (Export panel), remembered across sessions. */
+const exportOpts = {
+  get useView(): boolean {
+    return localStorage.getItem("voyager.exportUseView") !== "0";
+  },
+  set useView(v: boolean) {
+    localStorage.setItem("voyager.exportUseView", v ? "1" : "0");
+  },
+  get visibleCols(): boolean {
+    return localStorage.getItem("voyager.exportVisibleCols") !== "0";
+  },
+  set visibleCols(v: boolean) {
+    localStorage.setItem("voyager.exportVisibleCols", v ? "1" : "0");
+  },
+};
+
+/** Save the focused table as FITS or CSV. The Export panel's toggles decide
+ *  whether the sort + filters apply and whether only the visible columns, in
+ *  on-screen order, are written. FITS copies each field's bytes verbatim. */
+async function exportFocusedTable(format: "fits" | "csv"): Promise<void> {
+  const t = focusTable();
+  if (!t) {
+    say("Focus a table pane to export it");
+    return;
+  }
+  const path = t.frame.file.path;
+  const name = displayName(path);
+  const stem = isDerivedPath(path) ? name : `${name.replace(/\.fits?$/i, "")}_table`;
+  const out = format === "fits" ? await pickFitsSavePath(`${stem}.fits`) : await pickCsvSavePath(`${stem}.csv`);
+  if (!out) return;
+  say("exporting…");
+  const useView = exportOpts.useView;
+  // Session edits (deleted rows, row order, cleared cells) are always written.
+  const cols = tableExportColumns(path, t.hdu, exportOpts.visibleCols);
+  try {
+    let n: number;
+    if (format === "fits") {
+      n = await exportTable(path, t.hdu, out, useView, cols);
+    } else {
+      const all = (await columnsOf(path, t.hdu)).map((c) => c.index);
+      n = await exportTableCsv(path, t.hdu, out, cols ?? all, useView);
+    }
+    say(`exported ${n.toLocaleString()} rows${cols ? ` × ${cols.length} columns` : " (all columns)"} → ${out}`);
+  } catch (err) {
+    say(`export failed: ${String(err)}`, true);
+  }
+}
+
+// ---- crossmatch ---------------------------------------------------------------
+
+/** TOPCAT pair-match modes: [value, label, tooltip]. */
+const MATCH_MODES = [
+  ["best", "best for each A row", "Each A row pairs with its nearest B row; a B row may repeat (TOPCAT best1)"],
+  ["symmetric", "best, symmetric", "One-to-one: closest pairs first, each row used at most once (TOPCAT best)"],
+  ["best2", "best for each B row", "Each B row pairs with its nearest A row; an A row may repeat (TOPCAT best2)"],
+  ["all", "all matches", "Every A–B pair within the radius"],
+] as const satisfies ReadonlyArray<readonly [XmatchMode, string, string]>;
+
+/** TOPCAT join types: [value, label]. */
+const MATCH_JOINS = [
+  ["1and2", "1 and 2 (matched pairs)"],
+  ["all1", "all from 1"],
+  ["all2", "all from 2"],
+  ["1or2", "1 or 2 (everything)"],
+  ["1not2", "1 not 2 (unmatched A)"],
+  ["2not1", "2 not 1 (unmatched B)"],
+] as const satisfies ReadonlyArray<readonly [XmatchJoin, string]>;
+
+/** A select's value narrowed to one of `options`' keys (else `fallback`). */
+function pickOption<T extends string>(options: ReadonlyArray<readonly [T, ...string[]]>, value: string, fallback: T): T {
+  return options.find((o) => o[0] === value)?.[0] ?? fallback;
+}
+
+/** Every table HDU of every open frame (both sides of the Match dialog). */
+let matchList: { frame: Frame; hdu: number }[] = [];
+
+function matchSels(side: "a" | "b"): { table: HTMLSelectElement; ra: HTMLSelectElement; dec: HTMLSelectElement } {
+  return {
+    table: must<HTMLSelectElement>(`match-${side}-select`),
+    ra: must<HTMLSelectElement>(`match-${side}-ra`),
+    dec: must<HTMLSelectElement>(`match-${side}-dec`),
+  };
+}
+
+async function openMatchPanel(): Promise<void> {
+  tabs.hidePopover();
+  matchList = [];
+  for (const f of frames) {
+    if (f.composite) continue;
+    for (const h of f.file.hdus) if (isTableHdu(h)) matchList.push({ frame: f, hdu: h.index });
+  }
+  if (matchList.length === 0) {
+    say("Crossmatch needs an open table: open a catalog FITS file first");
+    return;
+  }
+  const label = (c: { frame: Frame; hdu: number }): string => `${frameName(c.frame)} · ${extLabel(c.frame, c.hdu)}`;
+  const ft = focusTable();
+  const a = Math.max(0, ft ? matchList.findIndex((c) => c.frame === ft.frame && c.hdu === ft.hdu) : 0);
+  const b = matchList.findIndex((c) => c.frame !== matchList[a].frame);
+  for (const [side, idx] of [
+    ["a", a],
+    ["b", b >= 0 ? b : a],
+  ] as const) {
+    const s = matchSels(side).table;
+    s.replaceChildren(
+      ...matchList.map((c, i) => {
+        const o = el("option", "", label(c));
+        o.value = String(i);
+        return o;
+      }),
+    );
+    s.value = String(idx);
+  }
+  must<HTMLElement>("match-status").textContent = "";
+  must<HTMLElement>("match-panel").style.display = "";
+  try {
+    await refreshMatchSide("a");
+    await refreshMatchSide("b");
+  } catch (err) {
+    must<HTMLElement>("match-status").textContent = String(err);
+  }
+}
+
+/** Fill one side's RA/Dec selects with its table's numeric columns, seeded
+ *  from its position pick (sky) or the name guesses. */
+async function refreshMatchSide(side: "a" | "b"): Promise<void> {
+  const sels = matchSels(side);
+  const c = matchList[Number(sels.table.value)];
+  if (!c) return;
+  const columns = await columnsOf(c.frame.file.path, c.hdu);
+  const numeric = columns.filter((col) => (col.kind === "int" || col.kind === "float") && col.sortable);
+  for (const s of [sels.ra, sels.dec]) {
+    s.replaceChildren(
+      ...numeric.map((col) => {
+        const o = el("option", "", col.name);
+        o.value = String(col.index);
+        return o;
+      }),
+    );
+  }
+  const { raCol, decCol } = positionColumns(columns, tableKey(c.frame.file.path, c.hdu));
+  if (raCol !== null) sels.ra.value = String(raCol);
+  if (decCol !== null) sels.dec.value = String(decCol);
+}
+
+async function runMatch(): Promise<void> {
+  const statusEl = must<HTMLElement>("match-status");
+  const A = matchSels("a");
+  const B = matchSels("b");
+  const a = matchList[Number(A.table.value)];
+  const b = matchList[Number(B.table.value)];
+  if (!a || !b) return;
+  const radius = Number(must<HTMLInputElement>("match-radius").value);
+  if (!Number.isFinite(radius) || radius <= 0) {
+    statusEl.textContent = "radius must be a positive number of arcsec";
+    return;
+  }
+  if (!A.ra.value || !A.dec.value || !B.ra.value || !B.dec.value) {
+    statusEl.textContent = "pick RA and Dec columns for both tables";
+    return;
+  }
+  const join = pickOption(MATCH_JOINS, must<HTMLSelectElement>("match-join").value, "1and2");
+  const runBtn = must<HTMLButtonElement>("match-run-btn");
+  runBtn.disabled = true;
+  statusEl.textContent = "matching…";
+  try {
+    const sum = await xmatchTables({
+      pathA: a.frame.file.path,
+      hduA: a.hdu,
+      raColA: Number(A.ra.value),
+      decColA: Number(A.dec.value),
+      pathB: b.frame.file.path,
+      hduB: b.hdu,
+      raColB: Number(B.ra.value),
+      decColB: Number(B.dec.value),
+      radiusArcsec: radius,
+      mode: pickOption(MATCH_MODES, must<HTMLSelectElement>("match-mode").value, "best"),
+      join,
+    });
+    must<HTMLElement>("match-panel").style.display = "none";
+    // A one-sided join has nothing in the other side's columns or Separation:
+    // start with them hidden (the table's Columns menu restores them).
+    const ncol = sum.columns.length;
+    const range = (lo: number, hi: number): number[] => Array.from({ length: hi - lo }, (_, i) => lo + i);
+    if (join === "1not2") presetHiddenColumns(sum.path, 0, range(sum.ncolsA, ncol));
+    if (join === "2not1") presetHiddenColumns(sum.path, 0, [...range(0, sum.ncolsA), ncol - 1]);
+    await openDerivedFrame(sum);
+    const skipped = sum.skippedA + sum.skippedB;
+    const pct = (n: number, d: number): string => (d > 0 ? ` (${((100 * n) / d).toFixed(1)}%)` : "");
+    say(
+      `${sum.matched.toLocaleString()} pair${sum.matched === 1 ? "" : "s"}: ` +
+        `A ${sum.matchedA.toLocaleString()}/${sum.totalA.toLocaleString()}${pct(sum.matchedA, sum.totalA)}, ` +
+        `B ${sum.matchedB.toLocaleString()}/${sum.totalB.toLocaleString()}${pct(sum.matchedB, sum.totalB)} matched` +
+        (sum.medianSepArcsec !== null ? `, median sep ${sum.medianSepArcsec.toFixed(3)}″` : "") +
+        ` → ${sum.nrows.toLocaleString()} rows` +
+        (skipped > 0 ? `; skipped ${skipped} row${skipped === 1 ? "" : "s"} with invalid coordinates` : ""),
+    );
+  } catch (err) {
+    statusEl.textContent = `match failed: ${String(err)}`;
+  } finally {
+    runBtn.disabled = false;
+  }
+}
+
+// ---- RGB composites -------------------------------------------------------------
+
+/** Re-derive what a composite draws after a panel change: structural changes
+ *  (band set / mode / channels) swap sources; the rest is uniforms only. */
+function pushComposite(f: Frame, structural: boolean): void {
+  const c = f.composite;
+  const v = f.views.get(f.hdu)?.viewer;
+  if (!c || !v) return;
   const { sources, display } = compositeDraw(c);
   if (sources.length === 0) return;
-  if (structural) frame.viewer.setCompositeSources(sources);
-  frame.viewer.setCompositeDisplay(display);
-  if (structural && frame === activeFrame()) renderStatus();
+  if (structural) v.setCompositeSources(sources);
+  v.setCompositeDisplay(display);
+  if (structural) {
+    tabs.render();
+    renderInfo();
+  }
 }
 
-/** An image frame offered by the RGB… dialog. */
+/** An image frame offered by the RGB dialog. */
 interface RgbCandidate {
   frame: Frame;
   hdu: number;
@@ -1473,18 +2173,18 @@ interface RgbCandidate {
 
 let rgbCandidates: RgbCandidate[] = [];
 
-/** Open the RGB… dialog: list open image frames (header-only band detection,
- *  instant), pre-tick those on the active frame's pixel grid (≤ MAX_BANDS),
- *  and disable the rest with the reason. */
+/** Open the RGB dialog: the open image frames (header-only band detection,
+ *  instant), those on the focused image's grid ticked (≤ MAX_BANDS), the
+ *  rest disabled with the reason. */
 async function openRgbDialog(): Promise<void> {
-  const readout = must<HTMLElement>("readout");
+  tabs.hidePopover();
   const pool = frames.filter((f) => !f.composite && !f.hiddenBy && !isDerivedPath(f.file.path));
   const cands: RgbCandidate[] = [];
   for (const f of pool) {
-    const hdu = frameImageHdu(f) ?? linkImageHdu(f);
+    const hdu = defaultImageHdu(f);
     if (hdu === null) continue;
     const info = f.file.hdus[hdu];
-    let wcs = f.viewerHdu === hdu ? f.wcs : null;
+    let wcs = f.views.get(hdu)?.wcs ?? null;
     if (!wcs) {
       try {
         const params = await getWcs(f.file.path, hdu);
@@ -1503,17 +2203,15 @@ async function openRgbDialog(): Promise<void> {
     cands.push({ frame: f, hdu, nx: info.shape[0], ny: info.shape[1], wcs, band, label, reason: null });
   }
   if (cands.length < 2) {
-    readout.textContent = "RGB needs at least 2 open image frames";
+    say("An RGB composite needs at least 2 open image frames");
     return;
   }
   // Blue → red, unrecognized filters last (stable for ties).
   cands.sort((a, b) => (a.band?.pivot_um ?? Infinity) - (b.band?.pivot_um ?? Infinity));
   rgbCandidates = cands;
-  // Reference grid: start from the active image, then take the finest pixel
-  // scale among the frames that can join it (overlapping sky, usable WCS) —
-  // ties keep the active frame, then the bluest. Bands on other grids are
-  // reprojected onto it. Frames elsewhere on the sky never steal it.
-  const act = activeFrame();
+  // Reference grid: start from the focused image, then the finest pixel scale
+  // among the frames that can join it.
+  const act = focus?.frame ?? null;
   const start = cands.find((c) => c.frame === act || c.frame === act?.hiddenBy) ?? cands[0];
   let ref = start;
   for (const c of cands) {
@@ -1531,7 +2229,6 @@ async function openRgbDialog(): Promise<void> {
     }),
   );
   sel.value = String(cands.indexOf(ref));
-
   const list = must<HTMLElement>("rgb-dialog-list");
   list.replaceChildren();
   cands.forEach((c, i) => {
@@ -1539,30 +2236,27 @@ async function openRgbDialog(): Promise<void> {
     const cb = el("input");
     cb.type = "checkbox";
     cb.id = `rgb-cand-${i}`;
-    cb.addEventListener("change", refreshRgbDialog);
-    const name = el("span", "rgb-cand-label", c.label);
+    cb.addEventListener("change", () => refreshRgbDialog());
     const file = el("span", "rgb-cand-file", displayName(c.frame.file.path));
     file.title = c.frame.file.path;
     const st = el("span", "rgb-cand-ok");
     st.id = `rgb-cand-st-${i}`;
-    row.append(cb, name, file, st);
+    row.append(cb, el("span", "rgb-cand-label", c.label), file, st);
     list.append(row);
   });
   refreshRgbDialog(true);
   must<HTMLElement>("rgb-dialog").style.display = "";
 }
 
-/** "30 mas" (pixel scale) or the size when there's no WCS. */
+/** "30 mas" (pixel scale), or the size when there's no WCS. */
 function gridLabel(c: { nx: number; ny: number; wcs: Wcs | null }): string {
   return c.wcs ? `${Math.round(c.wcs.pixScale() * 3.6e6 * 10) / 10} mas` : `${c.nx}×${c.ny} px, no WCS`;
 }
 
-/** Re-derive each candidate's status against the chosen reference grid:
- *  same grid, reprojected, or disabled with the reason. `initial` ticks every
- *  band that can join (≤ MAX_BANDS); later calls keep the user's ticks. */
-function refreshRgbDialog(initial: boolean | Event = false): void {
-  const sel = must<HTMLSelectElement>("rgb-ref-select");
-  const ref = rgbCandidates[Number(sel.value)];
+/** Each candidate's status against the chosen reference grid. `initial`
+ *  ticks every band that can join (≤ MAX_BANDS); later calls keep ticks. */
+function refreshRgbDialog(initial = false): void {
+  const ref = rgbCandidates[Number(must<HTMLSelectElement>("rgb-ref-select").value)];
   if (!ref) return;
   let ticked = 0;
   let warped = 0;
@@ -1574,15 +2268,14 @@ function refreshRgbDialog(initial: boolean | Event = false): void {
     c.reason = typeof m === "string" ? m : null;
     cb.disabled = c.reason !== null;
     if (c.reason !== null) cb.checked = false;
-    else if (initial === true) cb.checked = ticked < MAX_BANDS;
+    else if (initial) cb.checked = ticked < MAX_BANDS;
     if (c === ref) cb.checked = true;
     if (cb.checked) ticked++;
     if (c.reason !== null) bad++;
     const reproj = m !== null && typeof m !== "string" && !m.identity;
     if (reproj && cb.checked) warped++;
     st.className = c.reason ? "rgb-cand-bad" : "rgb-cand-ok";
-    st.textContent =
-      c === ref ? `reference · ${gridLabel(c)}` : c.reason ?? (reproj ? `reprojected · ${gridLabel(c)}` : "same grid");
+    st.textContent = c === ref ? `reference · ${gridLabel(c)}` : c.reason ?? (reproj ? `reprojected · ${gridLabel(c)}` : "same grid");
   });
   must<HTMLElement>("rgb-dialog-status").textContent =
     `${rgbCandidates.length - bad} of ${rgbCandidates.length} frames can join ${ref.label}'s grid` +
@@ -1590,9 +2283,8 @@ function refreshRgbDialog(initial: boolean | Event = false): void {
     (ticked > MAX_BANDS ? ` · at most ${MAX_BANDS} bands` : "");
 }
 
-/** Build the composite from the ticked bands: sample each band's stats
- *  (parallel, off the main thread), then add the composite frame and fold
- *  the band frames into it. */
+/** Build the composite from the ticked bands (their stats sampled in
+ *  parallel, off the main thread) and show it in the focused pane. */
 async function createComposite(): Promise<void> {
   const statusEl = must<HTMLElement>("rgb-dialog-status");
   const chosen = rgbCandidates.filter(
@@ -1601,10 +2293,6 @@ async function createComposite(): Promise<void> {
   const ref = rgbCandidates[Number(must<HTMLSelectElement>("rgb-ref-select").value)];
   if (!ref || !chosen.includes(ref)) {
     statusEl.textContent = "the reference band must be one of the ticked bands";
-    return;
-  }
-  if (chosen.length === 0) {
-    statusEl.textContent = "tick at least one band";
     return;
   }
   if (chosen.length > MAX_BANDS) {
@@ -1635,11 +2323,9 @@ async function createComposite(): Promise<void> {
     }
     const state = initialRgbState(bands, ref.nx, ref.ny, ref.wcs);
     must<HTMLElement>("rgb-dialog").style.display = "none";
-    await addFrame(ref.frame.file, { composite: state, hdu: ref.hdu });
+    await addFrame(ref.frame.file, "focus", { composite: state, hdu: ref.hdu });
     const units = distinctUnits(state);
-    if (units.length > 1) {
-      must<HTMLElement>("readout").textContent = `⚠ RGB bands have different units: ${units.join(", ")}`;
-    }
+    if (units.length > 1) say(`RGB bands have different units: ${units.join(", ")}`, true);
   } catch (err) {
     statusEl.textContent = `RGB failed: ${String(err)}`;
   } finally {
@@ -1647,1058 +2333,241 @@ async function createComposite(): Promise<void> {
   }
 }
 
-// ---- M5: table row → image locate ----------------------------------------
+// ---- shell: elements and widgets --------------------------------------------
 
-const RA_NAMES = new Set([
-  "ra", "raj2000", "ra_icrs", "alpha", "alpha_j2000", "alphawin_j2000",
-  "cen_ra", "sky_centroid_ra", "right_ascension", "ra_deg",
-]);
-const DEC_NAMES = new Set([
-  "dec", "dej2000", "dec_icrs", "delta", "delta_j2000", "deltawin_j2000",
-  "cen_dec", "sky_centroid_dec", "declination", "dec_deg",
-]);
-const X_NAMES = new Set(["x", "xcentroid", "x_image", "xwin_image", "xcen", "x_pix", "xpix"]);
-const Y_NAMES = new Set(["y", "ycentroid", "y_image", "ywin_image", "ycen", "y_pix", "ypix"]);
-
-type RowPosition = { kind: "sky"; ra: number; dec: number } | { kind: "pixel"; x: number; y: number };
-
-/** Heuristic name key: lowercased, with a crossmatch `_1`/`_2` suffix
- *  stripped so joined tables (RA_1, DEC_2, …) still auto-detect. */
-function heurName(name: string): string {
-  const n = name.toLowerCase();
-  return n.endsWith("_1") || n.endsWith("_2") ? n.slice(0, -2) : n;
+interface Ui {
+  tabsTop: HTMLElement;
+  tabsLeft: HTMLElement;
+  work: HTMLElement;
+  panes: HTMLElement;
+  empty: HTMLElement;
+  dockLeft: HTMLElement;
+  dockRight: HTMLElement;
+  /** Context line at the top of the right dock: what the inspector inspects. */
+  ctx: HTMLElement;
+  msg: HTMLElement;
+  regionInfo: HTMLElement;
+  readout: HTMLElement;
+  goto: HTMLInputElement;
+  layoutBtns: Map<PaneLayout, HTMLButtonElement>;
+  blinkBtn: HTMLButtonElement;
+  lockBtn: HTMLButtonElement;
+  lockBadge: HTMLElement;
+  fitBtn: HTMLButtonElement;
+  inspectorBtn: HTMLButtonElement;
+  /** Grid layout: the "New pane" slot shown while a tab is dragged over the
+   *  panes. */
+  ghost: HTMLElement;
+  // Display panel
+  colormap: HTMLSelectElement;
+  colorbar: HTMLCanvasElement;
+  stretch: HTMLSelectElement;
+  scaleBtns: Map<ScaleMode, HTMLButtonElement>;
+  limLo: HTMLInputElement;
+  limHi: HTMLInputElement;
+  cbLabel: HTMLElement;
+  cbReset: HTMLButtonElement;
+  histBox: HTMLElement;
+  // RGB, Regions, Selected region
+  rgbBody: HTMLElement;
+  regionBody: HTMLElement;
+  regionSaveFrame: HTMLSelectElement;
+  propsBox: HTMLElement;
+  // Positions, Find, Info
+  posKind: HTMLSelectElement;
+  posA: HTMLSelectElement;
+  posB: HTMLSelectElement;
+  overlayBtn: HTMLButtonElement;
+  overlayStatus: HTMLElement;
+  findRadius: HTMLInputElement;
+  findShapeBtns: Map<"circle" | "box", HTMLButtonElement>;
+  infoBody: HTMLElement;
 }
 
-/** First column (by index) whose lowercased name is in `names` and whose cell
- *  value is a finite number, or null. */
-function findNumericCol(
-  cells: TableCell[],
-  columns: TableColumn[],
-  names: Set<string>,
-): number | null {
-  for (const c of columns) {
-    if (!names.has(heurName(c.name))) continue;
-    const v = cells[c.index];
-    if (typeof v === "number" && Number.isFinite(v)) return v;
-  }
-  return null;
-}
+let ui!: Ui;
+let tabs!: FrameTabs<Frame>;
+let docks!: Docks<Kind>;
+let tools!: RegionTools;
+let hist!: HistogramPanel;
+let regionProps!: RegionProps;
+let prefsPanel!: PreferencesPanel;
+/** The native menu bar; null until installed (or if that failed, when the
+ *  page handles the ⌘ shortcuts itself). */
+let menu: AppMenu | null = null;
 
-/** Detect a row's position: a manual column override if set, else RA/Dec
- *  (degrees) preferred, else X/Y pixels, by name heuristic. */
-function rowPosition(
-  cells: TableCell[],
-  columns: TableColumn[],
-  override: PosOverride | null,
-): RowPosition | null {
-  if (override) return overridePosition(cells, override);
-  const ra = findNumericCol(cells, columns, RA_NAMES);
-  const dec = findNumericCol(cells, columns, DEC_NAMES);
-  if (ra !== null && dec !== null) return { kind: "sky", ra, dec };
-  const x = findNumericCol(cells, columns, X_NAMES);
-  const y = findNumericCol(cells, columns, Y_NAMES);
-  if (x !== null && y !== null) return { kind: "pixel", x, y };
-  return null;
-}
-
-/** Read a row's position from manually-picked columns (no name matching). */
-function overridePosition(cells: TableCell[], override: PosOverride): RowPosition | null {
-  const [a, b] = override.kind === "sky" ? [override.raCol, override.decCol] : [override.xCol, override.yCol];
-  const va = cells[a];
-  const vb = cells[b];
-  if (typeof va !== "number" || typeof vb !== "number" || !Number.isFinite(va) || !Number.isFinite(vb)) {
-    return null;
-  }
-  return override.kind === "sky" ? { kind: "sky", ra: va, dec: vb } : { kind: "pixel", x: va, y: vb };
-}
-
-/** The image HDU a catalog links to: the first viewable image in the file. */
-function linkImageHdu(frame: Frame): number | null {
-  const hdu = frame.file.hdus.find(isViewableImage);
-  return hdu ? hdu.index : null;
-}
-
-/** Clicking a catalog row: locate the source on the linked image and mark it. */
-async function locateRow(cells: TableCell[], columns: TableColumn[]): Promise<void> {
-  const frame = activeFrame();
-  if (!frame) return;
-  const readout = must<HTMLElement>("readout");
-  const imgHdu = linkImageHdu(frame);
-  if (imgHdu === null) {
-    readout.textContent = "no image HDU in this file to locate on";
-    return;
-  }
-  const pos = rowPosition(cells, columns, frame.posOverride);
-  if (!pos) {
-    readout.textContent = frame.posOverride
-      ? "the picked position columns aren't numeric for this row"
-      : "no RA/Dec or X/Y columns found in this table";
-    return;
-  }
-  // Split view already shows the linked image beside the table, so stay put;
-  // otherwise switch to it (leaving the Table tab — the single-view limitation).
-  if (!frameSplit(frame) && frame.viewerHdu !== imgHdu) await selectHdu(imgHdu);
-  const viewer = frame.viewer;
-  if (!viewer) return;
-  let x: number;
-  let y: number;
-  if (pos.kind === "pixel") {
-    // Catalog pixel columns are FITS 1-based; the viewer uses 0-based.
-    x = pos.x - 1;
-    y = pos.y - 1;
-  } else {
-    try {
-      const r = await resolveCoord(frame.file.path, imgHdu, `${pos.ra} ${pos.dec}`);
-      x = r.x;
-      y = r.y;
-    } catch (err) {
-      readout.textContent = `locate failed: ${String(err)}`;
-      return;
-    }
-  }
-  viewer.centerOn(x, y);
-  viewer.setMarker(x, y);
-}
-
-// ---- cross-file catalog → image overlay ----------------------------------
-
-/** Index of the first column whose (lowercased, `_1`/`_2`-stripped) name is
- *  in `names`, or null. */
-function findColIndex(columns: TableColumn[], names: Set<string>): number | null {
-  const c = columns.find((col) => names.has(heurName(col.name)));
-  return c ? c.index : null;
-}
-
-/** Project catalog rows onto one image: through its WCS (RA/Dec) or, when no
- *  sky mapping is available (same-frame only), its X/Y pixel columns. Returns
- *  flat [x0,y0,x1,y1,…] pairs + a parallel native-row-index array (for the
- *  reverse link), or null if nothing landed. */
-function projectRows(
-  wcs: Wcs | null,
-  ra: number[] | null,
-  dec: number[] | null,
-  xs: number[] | null,
-  ys: number[] | null,
-): { pts: Float64Array; rows: Int32Array } | null {
-  const useSky = wcs !== null && ra !== null && dec !== null;
-  const usePix = !useSky && xs !== null && ys !== null;
-  const n = useSky ? ra!.length : usePix ? xs!.length : 0;
-  if (n === 0) return null;
-  const pts = new Float64Array(n * 2);
-  const rows = new Int32Array(n);
-  let k = 0;
-  for (let i = 0; i < n; i++) {
-    let px: number;
-    let py: number;
-    if (useSky) {
-      if (!Number.isFinite(ra![i]) || !Number.isFinite(dec![i])) continue;
-      const p = wcs!.worldToPix(ra![i], dec![i]);
-      if (!p) continue;
-      px = p[0];
-      py = p[1];
-    } else {
-      if (!Number.isFinite(xs![i]) || !Number.isFinite(ys![i])) continue;
-      px = xs![i] - 1; // FITS 1-based → 0-based
-      py = ys![i] - 1;
-    }
-    pts[k * 2] = px;
-    pts[k * 2 + 1] = py;
-    rows[k] = i;
-    k++;
-  }
-  if (k === 0) return null;
-  return { pts: pts.subarray(0, k * 2), rows: rows.subarray(0, k) };
-}
-
-/** Overlay the active frame's catalog sources as markers: onto its own linked
- *  image (split view — with row ids for the image→row reverse link) and onto
- *  every other open WCS image frame (sky only, no reverse link). */
-async function overlayCatalogSources(): Promise<void> {
-  const src = activeFrame();
-  const status = must<HTMLElement>("readout");
-  if (!src) return;
-  const tblHdu = frameTableHdu(src);
-  if (tblHdu === null) {
-    status.textContent = "select a table HDU to overlay its sources";
-    return;
-  }
-  let columns: TableColumn[];
-  try {
-    columns = await tableColumns(src.file.path, tblHdu);
-  } catch (err) {
-    status.textContent = `overlay failed: ${String(err)}`;
-    return;
-  }
-  let raCol: number | null = null;
-  let decCol: number | null = null;
-  let xCol: number | null = null;
-  let yCol: number | null = null;
-  if (src.posOverride?.kind === "sky") {
-    raCol = src.posOverride.raCol;
-    decCol = src.posOverride.decCol;
-  } else if (src.posOverride?.kind === "pixel") {
-    xCol = src.posOverride.xCol;
-    yCol = src.posOverride.yCol;
-  } else {
-    raCol = findColIndex(columns, RA_NAMES);
-    decCol = findColIndex(columns, DEC_NAMES);
-    xCol = findColIndex(columns, X_NAMES);
-    yCol = findColIndex(columns, Y_NAMES);
-  }
-  const hasSky = raCol !== null && decCol !== null;
-  const hasPix = xCol !== null && yCol !== null;
-  if (!hasSky && !hasPix) {
-    status.textContent = "no RA/Dec or X/Y columns found in this table";
-    return;
-  }
-  let ra: number[] | null = null;
-  let dec: number[] | null = null;
-  let xs: number[] | null = null;
-  let ys: number[] | null = null;
-  try {
-    if (hasSky) [ra, dec] = await tableColumnsF64(src.file.path, tblHdu, [raCol!, decCol!]);
-    if (hasPix) [xs, ys] = await tableColumnsF64(src.file.path, tblHdu, [xCol!, yCol!]);
-  } catch (err) {
-    status.textContent = `overlay failed: ${String(err)}`;
-    return;
-  }
-  const total = hasSky ? ra!.length : xs!.length;
-  let targets = 0;
-
-  const origin = { frame: src, tableHdu: tblHdu };
-
-  // 1. The frame's own image (split view): row ids drive the reverse link.
-  if (src.viewer && src.viewerHdu !== null) {
-    const proj = projectRows(src.wcs, ra, dec, xs, ys);
-    if (proj) {
-      src.viewer.setSourceMarkers(proj.pts, proj.rows);
-      src.sourceFrom = origin;
-      targets++;
-    }
-  }
-  // 2. Other open WCS image frames — sky projection only (X/Y is this file's
-  //    own pixel grid, meaningless on another image). Row ids + provenance let
-  //    a marker click there jump back to the catalog frame's table row.
-  if (hasSky) {
-    for (const f of frames) {
-      if (f === src || !f.viewer || !f.wcs) continue;
-      const proj = projectRows(f.wcs, ra, dec, null, null);
-      if (proj) {
-        f.viewer.setSourceMarkers(proj.pts, proj.rows);
-        f.sourceFrom = origin;
-        targets++;
-      }
-    }
-  }
-
-  if (targets === 0) {
-    status.textContent = frameSplit(src)
-      ? "the image has no WCS/pixel mapping for these sources"
-      : "enable Split, or open an image frame with WCS, to overlay onto";
-    return;
-  }
-  status.textContent = `overlaid ${total} sources onto ${targets} image${targets === 1 ? "" : "s"}`;
-  refreshOverlayButtons();
-}
-
-/** Image→row reverse link: a source marker was clicked on `frame`'s image.
- *  Route to the catalog frame that produced the markers (its own frame for a
- *  same-file overlay, or a separate catalog frame for a cross-file overlay),
- *  bring that frame + its table forward, and scroll to + highlight the row. */
-async function locateSourceRow(frame: Frame, row: number): Promise<void> {
-  if (!tableView) return;
-  const origin = frame.sourceFrom;
-  const catFrame = origin?.frame ?? frame;
-  const tblHdu = origin?.tableHdu ?? frameTableHdu(catFrame);
-  if (tblHdu === null) return;
-  const idx = frames.indexOf(catFrame);
-  if (idx < 0) return;
-  if (idx !== active) await setActive(idx);
-
-  if (catFrame === frame && frameCanSplit(frame)) {
-    // Same file has both image + table: keep the image, reveal the row beside it.
-    if (!frameSplit(frame)) await toggleSplit();
-  } else if (catFrame.selectedHdu !== tblHdu && !frameSplit(catFrame)) {
-    // Cross-file (or table-only frame): select the catalog's table HDU.
-    await selectHdu(tblHdu);
-  } else if (!frameSplit(catFrame)) {
-    catFrame.tab = "table";
-    renderView();
-    await ensureTable(catFrame);
-  }
-  await tableView.revealRow(row);
-}
-
-/** Clear catalog source markers + their provenance from every frame. */
-function clearSourceOverlays(): void {
-  for (const f of frames) {
-    f.viewer?.setSourceMarkers(null);
-    f.sourceFrom = null;
-  }
-  tableView?.clearHighlight();
-  must<HTMLElement>("readout").textContent = "";
-  refreshOverlayButtons();
-}
-
-/** Show the "Clear overlay" button only when some frame has markers. */
-function refreshOverlayButtons(): void {
-  const any = frames.some((f) => f.viewer?.hasSourceMarkers());
-  must<HTMLElement>("clear-overlay-btn").style.display = any ? "" : "none";
-}
-
-// ---- manual position-column picker ----------------------------------------
-// Overrides the RA/DEC/X/Y name heuristics for a frame's table, for row→image
-// locate and the catalog overlay, when a catalog uses non-standard column
-// names. One picker in the toolbar, reflecting the active frame's table.
-
-/** Columns currently offered by the picker (the active frame's table). */
-let posPickerColumns: TableColumn[] = [];
-
-/** Read the picker's current selects into the active frame's posOverride. */
-function applyPosOverrideFromPicker(): void {
-  const frame = activeFrame();
-  if (!frame) return;
-  const kind = must<HTMLSelectElement>("pos-kind-select").value;
-  const aSel = must<HTMLSelectElement>("pos-col-a-select");
-  const bSel = must<HTMLSelectElement>("pos-col-b-select");
-  aSel.style.display = kind === "auto" ? "none" : "";
-  bSel.style.display = kind === "auto" ? "none" : "";
-  if (kind === "auto") {
-    frame.posOverride = null;
-    return;
-  }
-  if (aSel.value === "" || bSel.value === "") return; // no columns loaded yet
-  const a = Number(aSel.value);
-  const b = Number(bSel.value);
-  frame.posOverride =
-    kind === "sky" ? { kind: "sky", raCol: a, decCol: b } : { kind: "pixel", xCol: a, yCol: b };
-}
-
-/** Rebuild the column selects for a newly-loaded table, then reflect the
- *  active frame's current override (called whenever a table (re)loads). */
-function refreshPosColumnPicker(columns: TableColumn[]): void {
-  posPickerColumns = columns;
-  const aSel = must<HTMLSelectElement>("pos-col-a-select");
-  const bSel = must<HTMLSelectElement>("pos-col-b-select");
-  const opts = (): HTMLOptionElement[] =>
-    columns.map((c) => {
-      const opt = el("option", "", c.name);
-      opt.value = String(c.index);
-      return opt;
-    });
-  aSel.replaceChildren(...opts());
-  bSel.replaceChildren(...opts());
-  syncPosColumnPicker();
-}
-
-/** Reflect the active frame's posOverride into the picker's selects, without
- *  triggering a change (called on frame switch as well as table load). */
-function syncPosColumnPicker(): void {
-  const frame = activeFrame();
-  const kindSel = must<HTMLSelectElement>("pos-kind-select");
-  const aSel = must<HTMLSelectElement>("pos-col-a-select");
-  const bSel = must<HTMLSelectElement>("pos-col-b-select");
-  const override = frame?.posOverride ?? null;
-  kindSel.value = override?.kind ?? "auto";
-  if (override) {
-    aSel.value = String(override.kind === "sky" ? override.raCol : override.xCol);
-    bSel.value = String(override.kind === "sky" ? override.decCol : override.yCol);
-  }
-  const show = kindSel.value !== "auto";
-  aSel.style.display = show ? "" : "none";
-  bSel.style.display = show ? "" : "none";
-}
-
-// ---- open / close ---------------------------------------------------------
-
-// ---- crossmatch UI (M5+: Match dialog, export, coordinate probe) ----------
-
-/** Frames offering a table HDU, for the Match panel's pickers. */
-function matchCandidates(): { frame: Frame; hdu: number }[] {
-  const out: { frame: Frame; hdu: number }[] = [];
-  for (const frame of frames) {
-    const hdu = frameTableHdu(frame);
-    if (hdu !== null) out.push({ frame, hdu });
-  }
-  return out;
-}
-
-/** Table A (fixed = active frame) and the current Table B candidates. */
-let matchA: { frame: Frame; hdu: number } | null = null;
-let matchBList: { frame: Frame; hdu: number }[] = [];
-
-function matchSelsA(): { ra: HTMLSelectElement; dec: HTMLSelectElement } {
-  return { ra: must<HTMLSelectElement>("match-a-ra"), dec: must<HTMLSelectElement>("match-a-dec") };
-}
-
-function matchSelsB(): { ra: HTMLSelectElement; dec: HTMLSelectElement } {
-  return { ra: must<HTMLSelectElement>("match-b-ra"), dec: must<HTMLSelectElement>("match-b-dec") };
-}
-
-/** Fill RA/Dec column selects with a table's numeric columns, pre-seeded
- *  from its position override (sky) or the name heuristics. */
-function fillMatchColSelects(
-  sels: { ra: HTMLSelectElement; dec: HTMLSelectElement },
-  columns: TableColumn[],
-  override: PosOverride | null,
-): void {
-  const numeric = columns.filter((c) => (c.kind === "int" || c.kind === "float") && c.sortable);
-  for (const s of [sels.ra, sels.dec]) {
-    s.replaceChildren();
-    for (const c of numeric) {
-      const opt = el("option", "", c.name);
-      opt.value = String(c.index);
-      s.append(opt);
-    }
-  }
-  const ra = override?.kind === "sky" ? override.raCol : findColIndex(columns, RA_NAMES);
-  const dec = override?.kind === "sky" ? override.decCol : findColIndex(columns, DEC_NAMES);
-  if (ra !== null) sels.ra.value = String(ra);
-  if (dec !== null) sels.dec.value = String(dec);
-}
-
-async function openMatchPanel(): Promise<void> {
-  const frame = activeFrame();
-  const readout = must<HTMLElement>("readout");
-  if (!frame) return;
-  const aHdu = frameTableHdu(frame);
-  if (aHdu === null) {
-    readout.textContent = "select a table HDU to crossmatch";
-    return;
-  }
-  matchA = { frame, hdu: aHdu };
-  must<HTMLElement>("match-a-label").textContent = `${displayName(frame.file.path)} [${aHdu}]`;
-  matchBList = matchCandidates();
-  const bSel = must<HTMLSelectElement>("match-b-select");
-  bSel.replaceChildren();
-  matchBList.forEach((c, i) => {
-    const opt = el("option", "", `${displayName(c.frame.file.path)} [${c.hdu}]`);
-    opt.value = String(i);
-    bSel.append(opt);
-  });
-  // Default B: the first other frame's catalog (self-match stays possible).
-  const other = matchBList.findIndex((c) => c.frame !== frame);
-  bSel.value = String(other >= 0 ? other : 0);
-  must<HTMLElement>("match-status").textContent = "";
-  must<HTMLElement>("match-panel").style.display = "";
-  try {
-    fillMatchColSelects(matchSelsA(), await tableColumns(frame.file.path, aHdu), frame.posOverride);
-    await refreshMatchB();
-  } catch (err) {
-    must<HTMLElement>("match-status").textContent = String(err);
-  }
-}
-
-/** Reload Table B's column selects after the B table changes. */
-async function refreshMatchB(): Promise<void> {
-  const c = matchBList[Number(must<HTMLSelectElement>("match-b-select").value)];
-  if (!c) return;
-  fillMatchColSelects(matchSelsB(), await tableColumns(c.frame.file.path, c.hdu), c.frame.posOverride);
-}
-
-/** TOPCAT pair-match modes: [value, label, tooltip]. */
-const MATCH_MODES = [
-  ["best", "best for each A row", "Each A row pairs with its nearest B row; a B row may repeat (TOPCAT best1)"],
-  ["symmetric", "best, symmetric", "One-to-one: closest pairs first, each row used at most once (TOPCAT best)"],
-  ["best2", "best for each B row", "Each B row pairs with its nearest A row; an A row may repeat (TOPCAT best2)"],
-  ["all", "all matches", "Every A–B pair within the radius"],
-] as const satisfies ReadonlyArray<readonly [XmatchMode, string, string]>;
-
-/** TOPCAT join types: [value, label]. */
-const MATCH_JOINS = [
-  ["1and2", "1 and 2 (matched pairs)"],
-  ["all1", "all from 1"],
-  ["all2", "all from 2"],
-  ["1or2", "1 or 2 (everything)"],
-  ["1not2", "1 not 2 (unmatched A)"],
-  ["2not1", "2 not 1 (unmatched B)"],
-] as const satisfies ReadonlyArray<readonly [XmatchJoin, string]>;
-
-/** A select's value narrowed to one of `options`' keys (else `fallback`). */
-function pickOption<T extends string>(options: ReadonlyArray<readonly [T, ...string[]]>, value: string, fallback: T): T {
-  return options.find((o) => o[0] === value)?.[0] ?? fallback;
-}
-
-async function runMatch(): Promise<void> {
-  const statusEl = must<HTMLElement>("match-status");
-  const a = matchA;
-  const b = matchBList[Number(must<HTMLSelectElement>("match-b-select").value)];
-  if (!a || !b) return;
-  const radius = Number(must<HTMLInputElement>("match-radius").value);
-  if (!Number.isFinite(radius) || radius <= 0) {
-    statusEl.textContent = "radius must be a positive number of arcsec";
-    return;
-  }
-  const selsA = matchSelsA();
-  const selsB = matchSelsB();
-  if (!selsA.ra.value || !selsA.dec.value || !selsB.ra.value || !selsB.dec.value) {
-    statusEl.textContent = "pick RA and Dec columns for both tables";
-    return;
-  }
-  const join = pickOption(MATCH_JOINS, must<HTMLSelectElement>("match-join").value, "1and2");
-  const runBtn = must<HTMLButtonElement>("match-run-btn");
-  runBtn.disabled = true;
-  statusEl.textContent = "matching…";
-  try {
-    const sum = await xmatchTables({
-      pathA: a.frame.file.path,
-      hduA: a.hdu,
-      raColA: Number(selsA.ra.value),
-      decColA: Number(selsA.dec.value),
-      pathB: b.frame.file.path,
-      hduB: b.hdu,
-      raColB: Number(selsB.ra.value),
-      decColB: Number(selsB.dec.value),
-      radiusArcsec: radius,
-      mode: pickOption(MATCH_MODES, must<HTMLSelectElement>("match-mode").value, "best"),
-      join,
-    });
-    must<HTMLElement>("match-panel").style.display = "none";
-    // A one-sided join (1 not 2 / 2 not 1) has nothing in the other side's
-    // columns or Separation: start with them hidden (Columns ▾ restores).
-    const ncol = sum.columns.length;
-    const range = (lo: number, hi: number): number[] => Array.from({ length: hi - lo }, (_, i) => lo + i);
-    if (join === "1not2") tableView?.presetHidden(sum.path, 0, range(sum.ncolsA, ncol));
-    if (join === "2not1") tableView?.presetHidden(sum.path, 0, [...range(0, sum.ncolsA), ncol - 1]);
-    await openDerivedFrame(sum);
-    const skipped = sum.skippedA + sum.skippedB;
-    const pct = (n: number, d: number): string => (d > 0 ? ` (${((100 * n) / d).toFixed(1)}%)` : "");
-    must<HTMLElement>("readout").textContent =
-      `${sum.matched.toLocaleString()} pair${sum.matched === 1 ? "" : "s"}: ` +
-      `A ${sum.matchedA.toLocaleString()}/${sum.totalA.toLocaleString()}${pct(sum.matchedA, sum.totalA)}, ` +
-      `B ${sum.matchedB.toLocaleString()}/${sum.totalB.toLocaleString()}${pct(sum.matchedB, sum.totalB)} matched` +
-      (sum.medianSepArcsec !== null ? `, median sep ${sum.medianSepArcsec.toFixed(3)}″` : "") +
-      ` → ${sum.nrows.toLocaleString()} rows` +
-      (skipped > 0 ? ` — skipped ${skipped} row${skipped === 1 ? "" : "s"} with invalid coordinates` : "");
-  } catch (err) {
-    statusEl.textContent = `match failed: ${String(err)}`;
-  } finally {
-    runBtn.disabled = false;
-  }
-}
-
-/** Export options (Export ▾ toggles), remembered across sessions. */
-const exportOpts = {
-  get useView(): boolean {
-    return localStorage.getItem("voyager.exportUseView") !== "0";
-  },
-  set useView(v: boolean) {
-    localStorage.setItem("voyager.exportUseView", v ? "1" : "0");
-  },
-  get visibleCols(): boolean {
-    return localStorage.getItem("voyager.exportVisibleCols") !== "0";
-  },
-  set visibleCols(v: boolean) {
-    localStorage.setItem("voyager.exportVisibleCols", v ? "1" : "0");
-  },
-};
-
-/** Save the active table as FITS or CSV. The Export ▾ toggles decide whether
- *  the current sort + filters apply (else every row in file order) and
- *  whether only the visible columns, in on-screen order, are written (else
- *  every column in file order). FITS copies each field's bytes verbatim. */
-async function exportActiveTable(format: "fits" | "csv"): Promise<void> {
-  const frame = activeFrame();
-  const readout = must<HTMLElement>("readout");
-  if (!frame) return;
-  const tblHdu = frameTableHdu(frame);
-  if (tblHdu === null) {
-    readout.textContent = "select a table HDU to export";
-    return;
-  }
-  const name = displayName(frame.file.path);
-  const stem = isDerivedPath(frame.file.path) ? name : `${name.replace(/\.fits?$/i, "")}_table`;
-  const out =
-    format === "fits" ? await pickFitsSavePath(`${stem}.fits`) : await pickCsvSavePath(`${stem}.csv`);
-  if (!out) return;
-  readout.textContent = "exporting…";
-  const useView = exportOpts.useView;
-  // Visible columns in on-screen order, or every column not deleted (null =
-  // this table was never laid out: all columns). Session edits — deleted
-  // rows, row order, cleared cells, index columns — are always written.
-  const cols = tableView?.exportColumns(frame.file.path, tblHdu, exportOpts.visibleCols) ?? null;
-  try {
-    let n: number;
-    if (format === "fits") {
-      n = await exportTable(frame.file.path, tblHdu, out, useView, cols);
-    } else {
-      const all = (await tableColumns(frame.file.path, tblHdu)).map((c) => c.index);
-      n = await exportTableCsv(frame.file.path, tblHdu, out, cols ?? all, useView);
-    }
-    const ncol = cols?.length;
-    readout.textContent =
-      `exported ${n.toLocaleString()} rows${ncol !== undefined ? ` × ${ncol} columns` : " (all columns)"} → ${out}`;
-  } catch (err) {
-    readout.textContent = `export failed: ${String(err)}`;
-  }
-}
-
-/** Coordinate probe ("goto" for tables): find catalog rows near a typed
- *  coordinate, reveal the nearest in the table, mark it on a shown image. */
-async function probeCoordinate(query: string, mode: "goto" | "filter" = "goto"): Promise<void> {
-  const frame = activeFrame();
-  const readout = must<HTMLElement>("readout");
-  const box = must<HTMLInputElement>("probe-box");
-  if (!frame || !query.trim()) return;
-  const tblHdu = frameTableHdu(frame);
-  if (tblHdu === null) {
-    readout.textContent = "select a table HDU to search";
-    return;
-  }
-  const radius = Number(must<HTMLInputElement>("probe-radius").value);
-  if (!Number.isFinite(radius) || radius <= 0) {
-    readout.textContent = "probe radius must be a positive number of arcsec";
-    return;
-  }
-  try {
-    const { ra, dec } = await parseCoord(query);
-    const columns = await tableColumns(frame.file.path, tblHdu);
-    let raCol: number | null;
-    let decCol: number | null;
-    if (frame.posOverride?.kind === "sky") {
-      raCol = frame.posOverride.raCol;
-      decCol = frame.posOverride.decCol;
-    } else {
-      raCol = findColIndex(columns, RA_NAMES);
-      decCol = findColIndex(columns, DEC_NAMES);
-    }
-    if (raCol === null || decCol === null) {
-      readout.textContent = "no RA/Dec columns found (pick them with the position-column selector)";
-      return;
-    }
-    if (mode === "filter") {
-      const shape = must<HTMLSelectElement>("probe-shape").value === "box" ? "box" : "circle";
-      const what = shape === "box" ? `in a ±${radius}″ box around` : `within ${radius}″ of`;
-      const n = (await tableView?.setCone({
-        raCol,
-        decCol,
-        ra,
-        dec,
-        radiusArcsec: radius,
-        shape,
-        label: `${what} ${query.trim()}`,
-      })) ?? 0;
-      box.classList.toggle("goto-error", n === 0);
-      if (frame.viewer && frame.wcs) {
-        const p = frame.wcs.worldToPix(ra, dec);
-        if (p) frame.viewer.setMarker(p[0], p[1]);
-      }
-      readout.textContent = `${n.toLocaleString()} row${n === 1 ? "" : "s"} ${what} ${query.trim()}, nearest first`;
-      return;
-    }
-    const [ras, decs] = await tableColumnsF64(frame.file.path, tblHdu, [raCol, decCol]);
-    // One cone query is a linear scan over unit-vector chord distances —
-    // even 1M rows is milliseconds, no index needed for a single probe.
-    const d2r = Math.PI / 180;
-    const qx = Math.cos(dec * d2r) * Math.cos(ra * d2r);
-    const qy = Math.cos(dec * d2r) * Math.sin(ra * d2r);
-    const qz = Math.sin(dec * d2r);
-    const chord = 2 * Math.sin(((radius / 3600) * d2r) / 2);
-    const chord2 = chord * chord;
-    let bestRow = -1;
-    let bestD2 = Infinity;
-    let count = 0;
-    for (let i = 0; i < ras.length; i++) {
-      const r = ras[i];
-      const d = decs[i];
-      if (!Number.isFinite(r) || !Number.isFinite(d)) continue;
-      const cx = Math.cos(d * d2r) * Math.cos(r * d2r) - qx;
-      const cy = Math.cos(d * d2r) * Math.sin(r * d2r) - qy;
-      const cz = Math.sin(d * d2r) - qz;
-      const d2 = cx * cx + cy * cy + cz * cz;
-      if (d2 <= chord2) {
-        count++;
-        if (d2 < bestD2) {
-          bestD2 = d2;
-          bestRow = i;
-        }
-      }
-    }
-    if (bestRow < 0) {
-      readout.textContent = `no rows within ${radius}″ of ${query.trim()}`;
-      box.classList.add("goto-error");
-      return;
-    }
-    box.classList.remove("goto-error");
-    const sep = ((2 * Math.asin(Math.min(1, Math.sqrt(bestD2) / 2))) / d2r) * 3600;
-    await tableView?.revealRow(bestRow, true);
-    // Drop the goto crosshair at the probed coordinate on a shown image.
-    if (frame.viewer && frame.wcs) {
-      const p = frame.wcs.worldToPix(ra, dec);
-      if (p) frame.viewer.setMarker(p[0], p[1]);
-    }
-    readout.textContent =
-      `${count.toLocaleString()} row${count === 1 ? "" : "s"} within ${radius}″ — ` +
-      `nearest is row ${bestRow} at ${sep.toFixed(3)}″`;
-  } catch (err) {
-    readout.textContent = `probe failed: ${String(err)}`;
-    box.classList.add("goto-error");
-  }
-}
-
-async function openPath(path: string): Promise<void> {
-  const status = must<HTMLElement>("status-file");
-  // Already open? Just activate its frame (backend dedupes by path anyway).
-  const existing = frames.findIndex((f) => f.file.path === path && !f.composite);
-  if (existing >= 0) {
-    await setActive(existing);
-    return;
-  }
-  try {
-    status.textContent = `Opening ${path}…`;
-    const file = await openFits(path);
-    await addFrame(file);
-  } catch (err) {
-    status.textContent = `Failed to open ${path}: ${String(err)}`;
-  }
-}
-
-/** Create + activate a frame for an already-open file (real or derived), or
- *  — with `rgb` — an RGB composite over that (reference band's) file. */
-async function addFrame(
-  file: FileSummary,
-  rgb?: { composite: RgbState<Frame>; hdu: number },
-): Promise<void> {
-  const cell = el("div", "frame-cell");
-  must<HTMLElement>("frames-grid").append(cell);
-  // JWST-style files have an empty primary HDU; jump to the first image HDU
-  // that actually has pixels (usually SCI). With no image, open the first
-  // table (catalog files go straight to the Table view, not the header).
-  const firstImg = file.hdus.find(isViewableImage);
-  const firstTbl = file.hdus.find(isTableHdu);
-  const selectedHdu = rgb ? rgb.hdu : (firstImg ?? firstTbl)?.index ?? 0;
-  const hdu = file.hdus[selectedHdu];
-  const tab: ViewTab = isViewableImage(hdu) ? "image" : isTableHdu(hdu) ? "table" : "header";
-  const frame: Frame = {
-    file, selectedHdu, tab, cards: [], regionLayers: [], activeLayer: null, cell,
-    viewer: null, viewerHdu: null, wcs: null, sourceFrom: null, posOverride: null,
-    composite: rgb?.composite ?? null, hiddenBy: null,
-  };
-  cell.append(el("div", "frame-label", frameName(frame)));
-  if (rgb) {
-    const carried: PixelRegion[] = [];
-    for (const b of rgb.composite.bands) {
-      b.frame.hiddenBy = frame;
-      // Free the hidden band's WebGL context (WKWebView caps them; see #9),
-      // keeping its settings + regions; rebuilt lazily (ensureViewer) if the
-      // composite is expanded or closed.
-      retireViewer(b.frame);
-      // Paint the band's region layers onto the composite too. The composite
-      // gets copies ("F444W · sources.reg"); edits don't flow back. A band on
-      // the reference grid carries pixel regions 1:1; a reprojected band's go
-      // through the sky (as layer "Copy to…").
-      const regs = b.frame.pendingRegions ?? [];
-      const ref = { nx: rgb.composite.nx, ny: rgb.composite.ny, wcs: rgb.composite.wcs };
-      const m = gridMapFor(ref, b);
-      const sameGrid = typeof m !== "string" && m.identity;
-      for (const l of b.frame.regionLayers) {
-        const copy = newLayer(`${b.label} · ${l.name}`, null);
-        copy.visible = l.visible;
-        copy.warnings = l.warnings;
-        frame.regionLayers.push(copy);
-        const mine = regs.filter((r) => r.layer === l.id);
-        if (sameGrid) {
-          for (const r of mine) carried.push({ ...structuredClone(r), layer: copy.id });
-          continue;
-        }
-        try {
-          const plain = mine.map(({ layer: _l, ...r }) => r as PixelRegion);
-          const res = await transferRegions(b.path, b.hdu, file.path, rgb.hdu, plain);
-          copy.warnings = [...copy.warnings, ...res.warnings];
-          for (const r of res.regions) carried.push({ ...r, layer: copy.id });
-        } catch (err) {
-          copy.warnings = [...copy.warnings, `couldn't reproject from ${b.label}: ${String(err)}`];
-        }
-      }
-    }
-    if (frame.regionLayers.length > 0) {
-      frame.pendingRegions = carried;
-      frame.activeLayer = frame.regionLayers[0].id;
-    }
-  }
-  // Clicking a cell (tiled mode) makes it the active frame.
-  cell.addEventListener(
-    "pointerdown",
-    () => {
-      const idx = frames.indexOf(frame);
-      if (idx >= 0 && idx !== active) void setActive(idx);
-    },
-    true,
-  );
-  frames.push(frame);
-  must<HTMLElement>("empty-state").style.display = "none";
-  must<HTMLElement>("content").style.display = "";
-  await setActive(frames.length - 1);
-}
-
-/** Open a crossmatch result as a new frame: a synthetic single-HDU file
- *  whose table commands the backend serves under the derived path. */
-async function openDerivedFrame(sum: XmatchSummary): Promise<void> {
-  derivedNames.set(sum.path, sum.name);
-  const hdu: HduInfo = {
-    index: 0,
-    kind: "bin_table",
-    name: sum.name,
-    bitpix: 8,
-    shape: [],
-    header_offset: 0,
-    data_offset: 0,
-    data_len: 0,
-    ncards: 0,
-    nrows: sum.nrows,
-    ncols: sum.columns.length,
-  };
-  await addFrame({ path: sum.path, size: 0, hdus: [hdu], open_ms: 0 });
-}
-
-async function closeFrame(i: number): Promise<void> {
-  const frame = frames[i];
-  if (!frame) return;
-  if (frame.hiddenBy) {
-    // The composite reads through this band's open file.
-    must<HTMLElement>("readout").textContent =
-      "this band belongs to an RGB composite — close the composite first (or untick the band in its panel)";
-    return;
-  }
-  frame.viewer?.destroy();
-  if (pinnedFrame === frame) {
-    pinnedFrame = null;
-    must<HTMLElement>("readout").classList.remove("pinned");
-  }
-  frame.cell.remove();
-  if (frame.composite) {
-    // The composite shares its reference band's file: un-hide the bands, but
-    // leave every file open.
-    for (const f of frames) if (f.hiddenBy === frame) f.hiddenBy = null;
-  } else {
-    try {
-      await closeFits(frame.file.path);
-    } catch {
-      // Best effort; the frame is gone from the UI regardless.
-    }
-  }
-  frames.splice(i, 1);
-  // Shared panels may have been showing this frame; force a reload on reactivate.
-  tableLoadedFor = null;
-  histLoadedFor = null;
-  if (frames.length === 0) {
-    active = -1;
-    stopBlink();
-    histPanel?.clear();
-    must<HTMLElement>("content").style.display = "none";
-    must<HTMLElement>("empty-state").style.display = "";
-    renderFrameBar();
-    return;
-  }
-  active = -1; // force setActive to run fully
-  await setActive(Math.min(i, frames.length - 1));
-}
-
-async function openViaDialog(): Promise<void> {
-  // One at a time, in the dialog's order; the last one ends up active.
-  for (const path of await pickFitsFiles()) await openPath(path);
-}
-
-function makeSelect(
-  id: string,
-  options: readonly string[],
-  onChange: (value: string) => void,
-): HTMLSelectElement {
-  const select = el("select", "control-select");
-  select.id = id;
-  for (const name of options) {
-    const opt = el("option", "", name);
-    opt.value = name;
+function makeSelect(options: readonly (string | readonly [string, string])[], onChange: (value: string) => void, tip = ""): HTMLSelectElement {
+  const select = el("select");
+  for (const o of options) {
+    const [value, label] = typeof o === "string" ? [o, o] : o;
+    const opt = el("option", "", label);
+    opt.value = value;
     select.append(opt);
   }
+  if (tip) select.title = tip;
   select.addEventListener("change", () => onChange(select.value));
   return select;
 }
 
-function buildUi(): void {
-  const root = must<HTMLElement>("app");
-  root.replaceChildren();
+/** A labelled inspector row. */
+function drow(label: string, ...kids: HTMLElement[]): HTMLElement {
+  const r = el("div", "drow");
+  r.append(el("span", "dl", label), ...kids);
+  return r;
+}
 
-  // Sidebar top (#22): title + Open, then goto — the old top bar is gone so
-  // the image runs to the top of the window.
-  const sideTop = el("div", "side-top");
-  const title = el("span", "app-title", "Voyager");
-  const openBtn = el("button", "open-btn", "Open…");
-  openBtn.title = "Open FITS files (⌘O)";
-  openBtn.addEventListener("click", () => void openViaDialog());
-  sideTop.append(title, openBtn);
+/** Segmented text buttons for a small choice (Scale, export format). */
+function segButton(label: string, tip: string, onClick: () => void): HTMLButtonElement {
+  const b = el("button", undefined, label);
+  b.title = tip;
+  b.addEventListener("click", onClick);
+  b.addEventListener("mousedown", (e) => e.preventDefault());
+  return b;
+}
 
-  // Display section (single-band image frames).
-  const colormapSel = makeSelect(
-    "colormap-select",
-    COLORMAPS.map((c) => c.name),
-    (v) => {
-      activeFrame()?.viewer?.setColormap(v);
-      drawColorbar(v);
-    },
-  );
-  const stretchSel = makeSelect("stretch-select", STRETCHES, (v) =>
-    activeFrame()?.viewer?.setStretch(v as Stretch),
-  );
-  const scaleSel = makeSelect("scale-select", ["zscale", "minmax"], (v) => {
-    void activeFrame()?.viewer?.applyScaleMode(v as ScaleMode);
+function buildDisplayPanel(): { body: HTMLElement; parts: Pick<Ui, "colormap" | "colorbar" | "stretch" | "scaleBtns" | "limLo" | "limHi" | "cbLabel" | "cbReset" | "histBox"> } {
+  const colormap = makeSelect(COLORMAPS.map((c) => c.name), (v) => {
+    focusView()?.viewer?.setColormap(v);
+    drawColorbar(v);
   });
+  colormap.setAttribute("aria-label", "Colormap");
   const colorbar = el("canvas", "colorbar");
-  colorbar.id = "colorbar";
-  const limitInput = (id: string, tip: string): HTMLInputElement => {
-    const inp = el("input", "limit-input");
-    inp.id = id;
+  const stretch = makeSelect(STRETCHES, (v) => focusView()?.viewer?.setStretch(v as Stretch));
+  stretch.setAttribute("aria-label", "Stretch");
+  const scaleBtns = new Map<ScaleMode, HTMLButtonElement>();
+  const scaleSeg = el("div", "seg");
+  for (const [mode, tip] of [
+    ["zscale", "Limits from the zscale algorithm (as DS9)"],
+    ["minmax", "Limits from the data's minimum and maximum"],
+  ] as const) {
+    const b = segButton(mode, tip, () => {
+      const v = focusView()?.viewer;
+      if (!v) return;
+      void v.applyScaleMode(mode).then(syncDisplay);
+    });
+    scaleBtns.set(mode, b);
+    scaleSeg.append(b);
+  }
+  const limitInput = (tip: string): HTMLInputElement => {
+    const inp = el("input", "field limit-input");
     inp.inputMode = "decimal";
     inp.title = tip;
+    inp.setAttribute("aria-label", tip);
     inp.addEventListener("keydown", (e) => {
       if (e.key === "Enter") inp.blur();
     });
     inp.addEventListener("change", () => {
-      const v = activeFrame()?.viewer;
+      const v = focusView()?.viewer;
       if (!v) return;
-      const lo = Number(must<HTMLInputElement>("limit-lo").value);
-      const hi = Number(must<HTMLInputElement>("limit-hi").value);
+      const lo = Number(limLo.value);
+      const hi = Number(limHi.value);
       if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) v.setLimits(lo, hi);
       else showLimits(...v.getLimits());
     });
     return inp;
   };
-  const limLo = limitInput("limit-lo", "Lower display limit (black). Enter to apply.");
-  const limHi = limitInput("limit-hi", "Upper display limit (white). Enter to apply.");
+  const limLo = limitInput("Lower display limit (black); Enter applies");
+  const limHi = limitInput("Upper display limit (white); Enter applies");
   const cbLabel = el("span", "cb-label", "bias 0.50 · contrast 1.00");
-  cbLabel.id = "cb-label";
   cbLabel.title = "Right-drag on the image: ← bias → / ↑ contrast ↓. Double-right-click resets.";
-  const cbReset = el("button", "mini-btn", "reset");
-  cbReset.id = "cb-reset";
+  const cbReset = iconButton("reset", "Reset bias and contrast", () => focusView()?.viewer?.resetContrastBias(), "sm", 15);
   cbReset.style.visibility = "hidden";
-  cbReset.addEventListener("click", () => activeFrame()?.viewer?.resetContrastBias());
-  const gotoBox = el("input", "goto");
-  gotoBox.id = "goto-box";
-  gotoBox.placeholder = "goto α δ";
-  gotoBox.title =
-    'Center on a coordinate: "150.116 2.206", "10:00:27.9 +02:12:20", "10h00m28s 2d12m21s"';
-  gotoBox.addEventListener("keydown", (e) => {
-    if (e.key !== "Enter") return;
-    const frame = activeFrame();
-    if (!frame) return;
-    const query = gotoBox.value.trim();
-    if (!query) return;
-    resolveCoord(frame.file.path, frame.viewerHdu ?? frame.selectedHdu, query)
-      .then((r) => {
-        gotoBox.classList.remove("goto-error");
-        gotoBox.title = "";
-        frame.viewer?.centerOn(r.x, r.y);
-        frame.viewer?.setMarker(r.x, r.y);
-      })
-      .catch((err: unknown) => {
-        gotoBox.classList.add("goto-error");
-        gotoBox.title = String(err);
-        must<HTMLElement>("readout").textContent = String(err);
-      });
-  });
-  gotoBox.addEventListener("input", () => gotoBox.classList.remove("goto-error"));
-
-  const display = el("div", "display-section");
-  display.id = "display-section";
-  display.style.display = "none";
-  const dispHead = el("button", "sidebar-head section-toggle", "Display ▾");
-  const dispBody = el("div", "display-body");
-  dispHead.title = "Collapse/expand the display controls";
-  dispHead.addEventListener("click", () => {
-    const open = dispBody.style.display === "none";
-    dispBody.style.display = open ? "" : "none";
-    dispHead.textContent = open ? "Display ▾" : "Display ▸";
-    if (open) ensureHistogram();
-  });
-  const row = (label: string, ...kids: HTMLElement[]): HTMLElement => {
-    const r = el("div", "disp-row");
-    r.append(el("span", "disp-label", label), ...kids);
-    return r;
-  };
   const histBox = el("div", "disp-hist");
-  const limRow = row("Limits", limLo, el("span", "disp-dash", "–"), limHi);
-  const cbRow = el("div", "disp-row");
+  const cbRow = el("div", "drow");
   cbRow.append(cbLabel, cbReset);
-  dispBody.append(
-    row("Colormap", colormapSel),
+  const body = el("div", "pbd");
+  body.append(
+    drow("Colormap", colormap),
     colorbar,
-    row("Stretch", stretchSel),
-    row("Scale", scaleSel),
+    drow("Stretch", stretch),
+    drow("Scale", scaleSeg),
     histBox,
-    limRow,
+    drow("Limits", limLo, el("span", "dim", "–"), limHi),
     cbRow,
   );
-  display.append(dispHead, dispBody);
+  return { body, parts: { colormap, colorbar, stretch, scaleBtns, limLo, limHi, cbLabel, cbReset, histBox } };
+}
 
-  const filter = el("input", "filter");
-  filter.id = "filter-box";
-  filter.placeholder = "Filter header cards…";
-  filter.addEventListener("input", () => {
-    headerFilter = filter.value;
-    renderCards();
-  });
+function buildPositionsPanel(): { body: HTMLElement; parts: Pick<Ui, "posKind" | "posA" | "posB" | "overlayBtn" | "overlayStatus"> } {
+  const posKind = makeSelect(
+    [
+      ["auto", "Auto (by column name)"],
+      ["sky", "Sky: RA, Dec"],
+      ["pixel", "Pixel: X, Y"],
+    ],
+    (kind) => {
+      const t = focusTable();
+      if (t && kind !== "auto") {
+        // Seed the columns with the name guess for that kind.
+        void columnsOf(t.frame.file.path, t.hdu).then((cols) => {
+          const ga = findColIndex(cols, kind === "sky" ? RA_NAMES : X_NAMES);
+          const gb = findColIndex(cols, kind === "sky" ? DEC_NAMES : Y_NAMES);
+          if (ga !== null) posA.value = String(ga);
+          if (gb !== null) posB.value = String(gb);
+          applyPosOverride();
+        });
+      } else {
+        applyPosOverride();
+      }
+    },
+    "Where a row's position comes from, for locating rows on images, drawing sources and Find: guessed from column names, or columns you pick",
+  );
+  const posA = makeSelect([], () => applyPosOverride(), "RA (sky) or X (pixel) column");
+  const posB = makeSelect([], () => applyPosOverride(), "Dec (sky) or Y (pixel) column");
+  const overlayBtn = iconButton("markers", "Show this table's sources on every image", () => toggleOverlay());
+  const overlayStatus = el("span", "dim small");
+  const body = el("div", "pbd");
+  body.append(
+    drow("Source", posKind),
+    drow("Columns", posA, posB),
+    drow("On images", overlayBtn, overlayStatus),
+    el("div", "dim small", "Clicking a row centres every visible image pane on it. With sources shown, clicking a marker (Pan tool) finds its row."),
+  );
+  return { body, parts: { posKind, posA, posB, overlayBtn, overlayStatus } };
+}
 
-  // Table-tab controls: overlay this catalog's sources onto image frames.
-  const tableControls = el("div", "pane-bar");
-  tableControls.id = "table-controls";
-  const overlayBtn = el("button", "", "Overlay ▸ image");
-  overlayBtn.title =
-    "Mark this catalog's sources on the image: its own linked image (Split view) and any other open WCS image frame. Click a marker to jump to its table row.";
-  overlayBtn.addEventListener("click", () => void overlayCatalogSources());
-  const clearOverlayBtn = el("button", "", "Clear overlay");
-  clearOverlayBtn.id = "clear-overlay-btn";
-  clearOverlayBtn.style.display = "none";
-  clearOverlayBtn.addEventListener("click", () => clearSourceOverlays());
-  // Manual position-column picker: overrides the RA/DEC/X/Y name heuristics
-  // for row→image locate + overlay, for catalogs with non-standard names.
-  const posKindSel = makeSelect("pos-kind-select", ["auto", "sky", "pixel"], (kind) => {
-    if (kind !== "auto") {
-      // Seed the column selects with the name-heuristic guess, if any, so
-      // switching to a manual kind doesn't default to arbitrary columns.
-      const aSel = must<HTMLSelectElement>("pos-col-a-select");
-      const bSel = must<HTMLSelectElement>("pos-col-b-select");
-      const guessA =
-        kind === "sky" ? findColIndex(posPickerColumns, RA_NAMES) : findColIndex(posPickerColumns, X_NAMES);
-      const guessB =
-        kind === "sky" ? findColIndex(posPickerColumns, DEC_NAMES) : findColIndex(posPickerColumns, Y_NAMES);
-      if (guessA !== null) aSel.value = String(guessA);
-      if (guessB !== null) bSel.value = String(guessB);
-    }
-    applyPosOverrideFromPicker();
+function buildFindPanel(): { body: HTMLElement; parts: Pick<Ui, "findRadius" | "findShapeBtns"> } {
+  const findRadius = el("input", "field");
+  findRadius.value = "5";
+  findRadius.inputMode = "decimal";
+  findRadius.title = "Search radius in arcsec (for a box: half the side)";
+  findRadius.setAttribute("aria-label", "Search radius in arcsec");
+  findRadius.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") void probeCoordinate("filter");
   });
-  posKindSel.title =
-    "Position source for row→image locate + overlay: Auto (guess by column name), Sky (pick RA/Dec columns), or Pixel (pick X/Y columns)";
-  const posColASel = el("select", "control-select");
-  posColASel.id = "pos-col-a-select";
-  posColASel.style.display = "none";
-  posColASel.title = "RA (sky) or X (pixel) column";
-  posColASel.addEventListener("change", () => applyPosOverrideFromPicker());
-  const posColBSel = el("select", "control-select");
-  posColBSel.id = "pos-col-b-select";
-  posColBSel.style.display = "none";
-  posColBSel.title = "Dec (sky) or Y (pixel) column";
-  posColBSel.addEventListener("change", () => applyPosOverrideFromPicker());
-  // Crossmatch, export, and coordinate-probe controls (table tab).
-  const matchBtn = el("button", "", "Match…");
-  matchBtn.id = "match-btn";
-  matchBtn.title = "Crossmatch this catalog against another open catalog by sky position (TOPCAT pair match)";
-  matchBtn.addEventListener("click", () => void openMatchPanel());
-  const exportWrap = el("div", "table-cols-wrap");
-  const exportBtn = el("button", "", "Export ▾");
-  exportBtn.id = "export-table-btn";
-  exportBtn.title = "Save this table as FITS or CSV (choose rows and columns in the menu)";
-  const exportMenu = el("div", "table-cols-menu export-menu");
-  exportMenu.style.display = "none";
-  const exportItem = (label: string, title: string, format: "fits" | "csv"): HTMLButtonElement => {
-    const b = el("button", "menu-item", label);
-    b.title = title;
-    b.addEventListener("click", () => {
-      exportMenu.style.display = "none";
-      void exportActiveTable(format);
-    });
-    return b;
-  };
-  const exportToggle = (label: string, title: string, get: () => boolean, set: (v: boolean) => void): HTMLElement => {
+  const findShapeBtns = new Map<"circle" | "box", HTMLButtonElement>();
+  const shapes = el("div", "seg");
+  for (const [shape, tip] of [
+    ["circle", "Filter to a circle of this radius"],
+    ["box", "Filter to a north-up box of this half-width"],
+  ] as const) {
+    const b = iconButton(shape, tip, () => {
+      findShape = shape;
+      syncFindPanel();
+    }, "sm", 15);
+    findShapeBtns.set(shape, b);
+    shapes.append(b);
+  }
+  const actions = el("div", "drow");
+  actions.append(
+    el("span", "dl"),
+    iconButton("filter", "Keep the rows inside the region around the Go to coordinate, nearest first (Enter in Go to does this too)", () => void probeCoordinate("filter")),
+    iconButton("target", "Jump to the row nearest the Go to coordinate (no filter)", () => void probeCoordinate("nearest")),
+    iconButton("close", "Remove the coordinate filter (back to the previous sort)", () => {
+      const t = focusTable();
+      if (t?.pane.table) void t.pane.table.setCone(null).then(() => say("coordinate filter removed"));
+    }),
+  );
+  const body = el("div", "pbd");
+  body.append(
+    drow("Radius", findRadius, el("span", "dim", "″"), shapes),
+    actions,
+    el("div", "dim small", "Uses the coordinate typed in Go to (bottom dock): sexagesimal or decimal degrees."),
+  );
+  return { body, parts: { findRadius, findShapeBtns } };
+}
+
+function buildExportPanel(): HTMLElement {
+  const toggle = (label: string, title: string, get: () => boolean, set: (v: boolean) => void): HTMLElement => {
     const row = el("label", "menu-toggle");
     row.title = title;
     const cb = el("input");
@@ -2708,404 +2577,784 @@ function buildUi(): void {
     row.append(cb, el("span", "", label));
     return row;
   };
-  exportMenu.append(
-    exportToggle(
-      "Apply sort & filters",
-      "On: only the rows passing the current filters, in the current order. Off: every row, in file order.",
-      () => exportOpts.useView,
-      (v) => (exportOpts.useView = v),
-    ),
-    exportToggle(
-      "Visible columns only",
-      "On: the shown columns, in on-screen order. Off: every column, in file order.",
-      () => exportOpts.visibleCols,
-      (v) => (exportOpts.visibleCols = v),
-    ),
-    el("div", "menu-sep"),
-    exportItem("FITS…", "Save as a FITS binary table (values copied exactly)", "fits"),
-    exportItem("CSV…", "Save as comma-separated text (full-precision values)", "csv"),
+  const fmt = el("div", "seg");
+  fmt.append(
+    segButton("FITS…", "Save as a FITS binary table (values copied exactly)", () => void exportFocusedTable("fits")),
+    segButton("CSV…", "Save as comma-separated text (full-precision values)", () => void exportFocusedTable("csv")),
   );
-  exportBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    exportMenu.style.display = exportMenu.style.display === "none" ? "" : "none";
-  });
-  document.addEventListener("pointerdown", (e) => {
-    if (!exportWrap.contains(e.target as Node)) exportMenu.style.display = "none";
-  });
-  exportWrap.append(exportBtn, exportMenu);
-  const probeBox = el("input", "goto");
-  probeBox.id = "probe-box";
-  probeBox.placeholder = "Find coord…";
-  probeBox.title =
-    "Find catalog rows near a coordinate (sexagesimal or decimal degrees) — like goto, for tables. Enter to search.";
-  probeBox.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") void probeCoordinate(probeBox.value);
-  });
-  probeBox.addEventListener("input", () => probeBox.classList.remove("goto-error"));
-  const probeRadius = el("input", "probe-radius");
-  probeRadius.id = "probe-radius";
-  probeRadius.value = "5";
-  probeRadius.title = "Search radius in arcsec (for a box: half the side)";
-  const probeShape = el("select", "control-select");
-  probeShape.id = "probe-shape";
-  for (const [v, label] of [
-    ["circle", "○ circle"],
-    ["box", "□ box"],
-  ] as const) {
-    const opt = el("option", "", label);
-    opt.value = v;
-    probeShape.append(opt);
-  }
-  probeShape.title = "Region shape for Filter: a circle of that radius, or a north-up box of that half-width";
-  const probeFilterBtn = el("button", "", "Filter");
-  probeFilterBtn.title =
-    "Keep only rows inside the region, nearest first (↺ in the table bar or Esc returns to your previous sort; × removes the filter)";
-  probeFilterBtn.addEventListener("click", () => void probeCoordinate(probeBox.value, "filter"));
-  const probeGroup = el("div", "probe-group");
-  probeGroup.append(probeBox, el("span", "probe-label", "within"), probeRadius, el("span", "probe-label probe-unit", "″"), probeShape, probeFilterBtn);
-  tableControls.append(
-    overlayBtn,
-    clearOverlayBtn,
-    posKindSel,
-    posColASel,
-    posColBSel,
-    matchBtn,
-    exportWrap,
-    probeGroup,
+  const body = el("div", "pbd");
+  body.append(
+    toggle("Apply sort & filters", "On: only the rows passing the filters, in the current order. Off: every row, in file order.", () => exportOpts.useView, (v) => (exportOpts.useView = v)),
+    toggle("Visible columns only", "On: the shown columns, in on-screen order. Off: every column, in file order.", () => exportOpts.visibleCols, (v) => (exportOpts.visibleCols = v)),
+    drow("Save as", fmt),
   );
+  return body;
+}
 
-  // Crossmatch panel (floating; opened by the Match… button).
-  const matchPanel = el("div", "match-panel");
-  matchPanel.id = "match-panel";
-  matchPanel.style.display = "none";
-  matchPanel.classList.add("xm-panel");
-  const mpTitle = el("div", "match-title", "Crossmatch");
-  const mpClose = el("button", "match-close", "×");
-  mpClose.title = "Close";
-  mpClose.addEventListener("click", () => {
-    matchPanel.style.display = "none";
-  });
-  mpTitle.append(mpClose);
-  /** A labelled form row: label on the left, controls on the right. */
-  const xmRow = (label: string, ...controls: HTMLElement[]): HTMLElement => {
-    const row = el("div", "xm-row");
+/** The floating Crossmatch dialog (opened from the tab strip or Table menu). */
+function buildMatchDialog(): HTMLElement {
+  const panel = el("div", "match-panel xm-panel");
+  panel.id = "match-panel";
+  panel.style.display = "none";
+  const title = el("div", "match-title", "Crossmatch");
+  title.append(iconButton("close", "Close (Esc)", () => (panel.style.display = "none"), "sm", 14));
+  const row = (label: string, ...controls: HTMLElement[]): HTMLElement => {
+    const r = el("div", "xm-row");
     const ctl = el("div", "xm-ctl");
     ctl.append(...controls);
-    row.append(el("span", "xm-label", label), ctl);
-    return row;
+    r.append(el("span", "xm-label", label), ctl);
+    return r;
   };
-  const xmSection = (title: string, ...rows: HTMLElement[]): HTMLElement => {
-    const sec = el("div", "xm-section");
-    sec.append(el("div", "xm-head", title), ...rows);
-    return sec;
+  const section = (head: string, ...rows: HTMLElement[]): HTMLElement => {
+    const s = el("div", "xm-section");
+    s.append(el("div", "xm-head", head), ...rows);
+    return s;
   };
-  const aLabel = el("span", "xm-name");
-  aLabel.id = "match-a-label";
-  const aRa = el("select", "xm-select");
-  aRa.id = "match-a-ra";
-  aRa.title = "Table A RA column (deg)";
-  const aDec = el("select", "xm-select");
-  aDec.id = "match-a-dec";
-  aDec.title = "Table A Dec column (deg)";
-  const bTableSel = el("select", "xm-select xm-wide");
-  bTableSel.id = "match-b-select";
-  bTableSel.title = "Table B: another open catalog (or this one, for a self-match)";
-  bTableSel.addEventListener("change", () => void refreshMatchB());
-  const bRa = el("select", "xm-select");
-  bRa.id = "match-b-ra";
-  bRa.title = "Table B RA column (deg)";
-  const bDec = el("select", "xm-select");
-  bDec.id = "match-b-dec";
-  bDec.title = "Table B Dec column (deg)";
-  const radiusIn = el("input", "xm-input");
-  radiusIn.id = "match-radius";
-  radiusIn.value = "1";
-  radiusIn.title = "Match radius (arcsec)";
-  const modeSel = el("select", "xm-select xm-wide");
-  modeSel.id = "match-mode";
+  const select = (id: string, cls: string, tip: string): HTMLSelectElement => {
+    const s = el("select", cls);
+    s.id = id;
+    s.title = tip;
+    return s;
+  };
+  const side = (s: "a" | "b", name: string): HTMLElement => {
+    const table = select(`match-${s}-select`, "xm-select xm-wide", `Table ${name}`);
+    table.addEventListener("change", () => void refreshMatchSide(s));
+    return section(
+      `Table ${name}`,
+      row("Table", table),
+      row("RA / Dec", select(`match-${s}-ra`, "xm-select", `Table ${name} RA column (deg)`), select(`match-${s}-dec`, "xm-select", `Table ${name} Dec column (deg)`)),
+    );
+  };
+  const radius = el("input", "xm-input");
+  radius.id = "match-radius";
+  radius.value = "1";
+  radius.title = "Match radius (arcsec)";
+  const mode = select("match-mode", "xm-select xm-wide", "Which pairs count as matches (TOPCAT pair-match modes)");
   for (const [v, label, tip] of MATCH_MODES) {
-    const opt = el("option", "", label);
-    opt.value = v;
-    opt.title = tip;
-    modeSel.append(opt);
+    const o = el("option", "", label);
+    o.value = v;
+    o.title = tip;
+    mode.append(o);
   }
-  modeSel.title = "Which pairs count as matches (TOPCAT pair-match modes)";
-  const joinSel = el("select", "xm-select xm-wide");
-  joinSel.id = "match-join";
+  const join = select("match-join", "xm-select xm-wide", "Which rows the result keeps (TOPCAT join types)");
   for (const [v, label] of MATCH_JOINS) {
-    const opt = el("option", "", label);
-    opt.value = v;
-    joinSel.append(opt);
+    const o = el("option", "", label);
+    o.value = v;
+    join.append(o);
   }
-  joinSel.title = "Which rows the result keeps (TOPCAT join types)";
-  const mpRun = el("button", "xm-run", "Run match");
-  mpRun.id = "match-run-btn";
-  mpRun.addEventListener("click", () => void runMatch());
-  const mpStatus = el("div", "match-status xm-status");
-  mpStatus.id = "match-status";
+  const run = el("button", "xm-run", "Run match");
+  run.id = "match-run-btn";
+  run.addEventListener("click", () => void runMatch());
+  const status = el("div", "match-status xm-status");
+  status.id = "match-status";
   const foot = el("div", "xm-foot");
-  foot.append(mpStatus, mpRun);
-  matchPanel.append(
-    mpTitle,
-    xmSection("Table A", xmRow("Table", aLabel), xmRow("RA / Dec", aRa, aDec)),
-    xmSection("Table B", xmRow("Table", bTableSel), xmRow("RA / Dec", bRa, bDec)),
-    xmSection(
-      "Match",
-      xmRow("Radius", radiusIn, el("span", "xm-unit", "arcsec")),
-      xmRow("Pairs", modeSel),
-      xmRow("Keep", joinSel),
-    ),
+  foot.append(status, run);
+  panel.append(
+    title,
+    side("a", "A"),
+    side("b", "B"),
+    section("Match", row("Radius", radius, el("span", "xm-unit", "arcsec")), row("Pairs", mode), row("Keep", join)),
     foot,
   );
-  document.body.append(matchPanel);
+  return panel;
+}
 
-  // RGB composite dialog (floating; opened by RGB…).
-  const rgbDialog = el("div", "match-panel");
-  rgbDialog.id = "rgb-dialog";
-  rgbDialog.style.display = "none";
-  const rdTitle = el("div", "match-title", "RGB composite");
-  const rdClose = el("button", "match-close", "×");
-  rdClose.title = "Close";
-  rdClose.addEventListener("click", () => {
-    rgbDialog.style.display = "none";
-  });
-  rdTitle.append(rdClose);
-  const rdRef = el("label", "match-row", "Reference grid ");
-  rdRef.title = "The pixel grid the composite is drawn on (WCS, regions, readout). Bands on other grids are reprojected onto it.";
-  const rdRefSel = el("select");
-  rdRefSel.id = "rgb-ref-select";
-  rdRefSel.addEventListener("change", () => refreshRgbDialog());
-  rdRef.append(rdRefSel);
-  const rdList = el("div", "rgb-cand-list");
-  rdList.id = "rgb-dialog-list";
-  const rdRow = el("div", "match-row");
-  const rdCreate = el("button", "", "Create composite");
-  rdCreate.id = "rgb-create-btn";
-  rdCreate.addEventListener("click", () => void createComposite());
-  rdRow.append(rdCreate);
-  const rdStatus = el("div", "match-status");
-  rdStatus.id = "rgb-dialog-status";
-  rgbDialog.append(rdTitle, rdRef, rdList, rdRow, rdStatus);
-  document.body.append(rgbDialog);
+/** The floating RGB composite dialog. */
+function buildRgbDialog(): HTMLElement {
+  const dialog = el("div", "match-panel");
+  dialog.id = "rgb-dialog";
+  dialog.style.display = "none";
+  const title = el("div", "match-title", "RGB composite");
+  title.append(iconButton("close", "Close (Esc)", () => (dialog.style.display = "none"), "sm", 14));
+  const refRow = el("label", "match-row", "Reference grid ");
+  refRow.title = "The pixel grid the composite is drawn on (WCS, regions, readout). Bands on other grids are reprojected onto it.";
+  const refSel = el("select");
+  refSel.id = "rgb-ref-select";
+  refSel.addEventListener("change", () => refreshRgbDialog());
+  refRow.append(refSel);
+  const list = el("div", "rgb-cand-list");
+  list.id = "rgb-dialog-list";
+  const btnRow = el("div", "match-row");
+  const create = el("button", "", "Create composite");
+  create.id = "rgb-create-btn";
+  create.addEventListener("click", () => void createComposite());
+  btnRow.append(create);
+  const status = el("div", "match-status");
+  status.id = "rgb-dialog-status";
+  dialog.append(title, refRow, list, btnRow, status);
+  return dialog;
+}
 
-  const content = el("div", "content");
-  content.id = "content";
-  content.style.display = "none";
-
-  const sidebar = el("aside", "sidebar");
-  const sidebarHead = el("div", "sidebar-head", "HDUs");
-  sidebarHead.id = "sidebar-head";
-  const hduList = el("div", "hdu-list");
-  hduList.id = "hdu-list";
-  const sideGoto = el("div", "side-goto");
-  sideGoto.append(gotoBox);
-  // View switch (Image / Table / Header + Split) lives in the sidebar as a
-  // segmented control rather than tabs over the image (#22).
-  sidebar.append(sideTop, sideGoto, sidebarHead, hduList, display);
-
-  const main = el("main", "main");
-
-  const frameBar = el("div", "frame-bar");
-  frameBar.id = "frame-bar";
-  frameBar.style.display = "none";
-
-  const tabs = el("div", "view-tabs");
-  tabs.id = "view-tabs";
-  tabs.style.display = "none";
-  const tabLabels: Record<ViewTab, string> = { image: "Image", table: "Table", header: "Header" };
-  for (const tab of ["image", "table", "header"] as const) {
-    const btn = el("button", "tab", tabLabels[tab]);
-    btn.id = `tab-${tab}`;
-    btn.addEventListener("click", () => setTab(tab));
-    tabs.append(btn);
-  }
-  // Split toggle (image + table side by side); only shown when the file has
-  // both, right-aligned in the tab row.
-  const splitBtn = el("button", "tab tab-split", "Split");
-  splitBtn.id = "tab-split";
-  splitBtn.title = "Show the image and table side by side";
-  splitBtn.style.display = "none";
-  splitBtn.addEventListener("click", () => void toggleSplit());
-  tabs.append(splitBtn);
-  sideGoto.after(tabs);
-
-  const imagePane = el("div", "image-pane");
-  imagePane.id = "image-pane";
-  imagePane.style.display = "none";
-  // Frame cells (one Viewer each) live in this grid; the histogram panel is a
-  // floating overlay sibling.
-  const framesGrid = el("div", "frames-grid");
-  framesGrid.id = "frames-grid";
-  imagePane.append(framesGrid);
-
-  const tablePane = el("div", "table-pane");
-  tablePane.id = "table-pane";
-  tablePane.style.display = "none";
-  tablePane.append(tableControls);
-
-  const headerPane = el("div", "header-pane");
-  headerPane.id = "header-pane";
-  const table = el("table", "cards");
-  const thead = el("thead");
-  const headRow = el("tr");
-  headRow.append(el("th", "", "Keyword"), el("th", "", "Value"), el("th", "", "Comment"));
-  thead.append(headRow);
-  const tbody = el("tbody");
-  tbody.id = "card-body";
-  table.append(thead, tbody);
-  const headerBar = el("div", "pane-bar");
-  headerBar.append(filter);
-  const headerScroll = el("div", "header-scroll");
-  headerScroll.append(table);
-  headerPane.append(headerBar, headerScroll);
-
-  // The three panes share a flex container: stacked (only one shown) in
-  // single-view, side by side in split view (see #view-panes.split in CSS).
-  const viewPanes = el("div", "view-panes");
-  viewPanes.id = "view-panes";
-  viewPanes.append(imagePane, tablePane, headerPane);
-  main.append(frameBar, viewPanes);
-  content.append(sidebar, main);
-
+function buildUi(): void {
+  const app = must<HTMLElement>("app");
+  const tabsTop = el("div", "htabs");
+  tabsTop.setAttribute("role", "tablist");
+  tabsTop.setAttribute("aria-label", "Frames");
+  const tabsLeft = el("aside", "vtabs");
+  tabsLeft.setAttribute("aria-label", "Frames");
+  const dockLeft = el("aside", "dock dock-left");
+  dockLeft.setAttribute("aria-label", "Left panel dock");
+  const dockRight = el("aside", "dock dock-right");
+  dockRight.setAttribute("aria-label", "Inspector");
+  const ctx = el("div", "ctx");
+  const panesEl = el("div", "panes");
+  panesEl.setAttribute("aria-label", "Panes");
   const empty = el("div", "empty-state");
-  empty.id = "empty-state";
-  const emptyOpen = el("button", "open-btn", "Open…");
-  emptyOpen.addEventListener("click", () => void openViaDialog());
   empty.append(
-    el("div", "app-title empty-brand", "Voyager"),
+    el("div", "empty-brand", "Voyager"),
     el("div", "empty-title", "No file open"),
-    emptyOpen,
-    el("div", "empty-hint", "or press ⌘O, or double-click a .fits file in Finder"),
+    el("div", "empty-hint", "File ▸ Open… (⌘O), or double-click a .fits file in Finder"),
   );
 
-  const status = el("footer", "status");
-  const statusFile = el("span", "status-file", "No file open");
-  statusFile.id = "status-file";
-  // Selected-region description: its own element so the live pixel readout
-  // (updated on every pointermove) never overwrites it. Persists until the
-  // region is deselected.
+  // Bottom dock: arrange panes · compare · go to · messages · readout ·
+  // inspector toggle.
+  const layoutBtns = new Map<PaneLayout, HTMLButtonElement>();
+  const layoutGrp = el("div", "grp");
+  for (const [l, ic, tip] of [
+    ["single", "single", "Single: one pane at a time; the others stay open (⌘1)"],
+    ["side", "cols", "Side by side: the open panes in columns (⌘2)"],
+    ["stack", "rows", "Stacked: the open panes in rows (⌘3)"],
+    ["grid", "grid", "Grid: the open panes in a grid (⌘4)"],
+  ] as const) {
+    const b = iconButton(ic, tip, () => setLayout(l));
+    layoutBtns.set(l, b);
+    layoutGrp.append(b);
+  }
+  const compareGrp = el("div", "grp");
+  const blinkBtn = iconButton("blink", "Blink: cycle through the image panes (B)", () => toggleBlink());
+  const lockBtn = iconButton("lock", "", () => cycleLock());
+  const lockBadge = el("span", "badge");
+  lockBtn.append(lockBadge);
+  compareGrp.append(blinkBtn, lockBtn);
+  const gotoGrp = el("div", "grp");
+  const goto = el("input", "field goto");
+  goto.type = "text";
+  goto.autocomplete = "off";
+  goto.spellcheck = false;
+  goto.setAttribute("aria-label", "Go to coordinate");
+  goto.title = 'A coordinate: "150.116 2.206", "10:00:27.9 +02:12:20", "10h00m28s 2d12m21s". Enter centres the focused image on it, or filters the focused table to rows near it.';
+  goto.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") gotoCoordinate();
+  });
+  goto.addEventListener("input", () => goto.classList.remove("goto-error"));
+  const fitBtn = iconButton("fit", "Fit the focused image to its pane (⌘0)", () => fitFocused());
+  gotoGrp.append(goto, fitBtn);
+  const msg = el("span", "dock-msg");
   const regionInfo = el("span", "region-info");
-  regionInfo.id = "region-info";
   const readout = el("span", "readout");
-  readout.id = "readout";
-  status.append(statusFile, regionInfo, readout);
+  const endGrp = el("div", "grp grp-end");
+  const inspectorBtn = iconButton("inspector", "", () => toggleInspector());
+  endGrp.append(inspectorBtn);
+  const bottom = el("div", "dockb");
+  bottom.setAttribute("aria-label", "Bottom dock");
+  bottom.append(layoutGrp, compareGrp, gotoGrp, msg, regionInfo, readout, endGrp);
+  const ghost = el("div", "pane-ghost");
+  ghost.append(icon("plus", 22), el("span", "", "New pane"));
 
-  root.append(empty, content, status);
+  const stage = el("div", "stage");
+  stage.append(panesEl);
+  const center = el("div", "center");
+  center.append(tabsTop, stage);
+  const work = el("div", "work");
+  work.classList.toggle("no-inspector", !inspectorOn);
+  work.append(tabsLeft, dockLeft, center, dockRight);
+  // The bottom dock spans the window, so its right end (the inspector
+  // toggle) stays in the corner whether or not the inspector is shown.
+  app.replaceChildren(work, bottom);
+  document.body.append(buildMatchDialog(), buildRgbDialog());
 
-  document.addEventListener("keydown", (e) => {
-    const t = document.activeElement;
-    // Color swatches, checkboxes and radios keep focus after a click but take
-    // no text, so app shortcuts (⌘Z right after picking a color) still apply.
-    const nonText = t instanceof HTMLInputElement && ["color", "checkbox", "radio", "range", "button"].includes(t.type);
-    const typing =
-      (t instanceof HTMLInputElement && !nonText) ||
-      t instanceof HTMLSelectElement ||
-      t instanceof HTMLTextAreaElement;
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "o") {
-      e.preventDefault();
-      void openViaDialog();
-      return;
-    }
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "w") {
-      e.preventDefault();
-      if (active >= 0) void closeFrame(active);
-      return;
-    }
-    if (e.key === "Escape") {
-      if (pinnedFrame && pinnedFrame !== activeFrame()) pinnedFrame.viewer?.escape();
-      activeFrame()?.viewer?.escape();
-      // The table's Esc (clear selection / previous sort) also works with
-      // focus on a toolbar control, e.g. right after pressing Filter.
-      if (must<HTMLElement>("table-pane").style.display !== "none") tableView?.escape();
-    }
-    if ((e.key === "Delete" || e.key === "Backspace") && !typing) {
-      e.preventDefault();
-      activeFrame()?.viewer?.deleteSelected();
-    }
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z" && !typing) {
-      e.preventDefault();
-      if (e.shiftKey) activeFrame()?.viewer?.redo();
-      else activeFrame()?.viewer?.undo();
-    }
-    if (e.key === "Enter" && !typing) {
-      activeFrame()?.viewer?.finishPolygonDraft();
-    }
-    if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      if (e.key === "]") {
-        e.preventDefault();
-        cycleFrame(1);
-      } else if (e.key === "[") {
-        e.preventDefault();
-        cycleFrame(-1);
-      } else if (e.key === "b") {
-        toggleBlink();
-      } else if (e.key === "g") {
-        toggleGrid();
-      }
-    }
-  });
+  const display = buildDisplayPanel();
+  const positions = buildPositionsPanel();
+  const find = buildFindPanel();
+  const rgbBody = el("div", "pbd");
+  const propsBox = el("div", "pbd");
+  const infoBody = el("div", "pbd");
+  const rp = buildRegionPanel(regionHost);
+  const regionsBody = el("div", "pbd");
+  regionsBody.append(rp.root);
 
-  tableView = new TableView(tablePane, (cells, columns) => void locateRow(cells, columns));
+  ui = {
+    tabsTop,
+    tabsLeft,
+    work,
+    panes: panesEl,
+    empty,
+    dockLeft,
+    dockRight,
+    ctx,
+    msg,
+    regionInfo,
+    readout,
+    goto,
+    layoutBtns,
+    blinkBtn,
+    lockBtn,
+    lockBadge,
+    fitBtn,
+    inspectorBtn,
+    ghost,
+    ...display.parts,
+    rgbBody,
+    regionBody: rp.body,
+    regionSaveFrame: rp.frameSelect,
+    propsBox,
+    ...positions.parts,
+    ...find.parts,
+    infoBody,
+  };
 
-  histPanel = new HistogramPanel(histBox, (lo, hi) => activeFrame()?.viewer?.setLimits(lo, hi), true);
-
-  const rp = buildRegionPanel(regionHost, () => showRegionPanel(false));
-  imagePane.append(rp.root);
-  regionTools = new RegionTools({
-    grid: () => toggleGrid(),
-    blink: () => toggleBlink(),
-    lock: () => cycleLock(),
-    rgb: () => void openRgbDialog(),
+  tools = new RegionTools({
     load: () => void loadRegionsViaDialog(),
-    toggleLayers: () => showRegionPanel(must<HTMLElement>("region-panel").style.display === "none"),
-    setTool: (tool, shape) => {
-      regionTool = tool;
-      if (shape) createShape = shape;
-      const v = activeFrame()?.viewer;
-      v?.setCreateShape(createShape);
-      v?.setTool(regionTool);
-      syncRegionTools();
-    },
-    undo: () => activeFrame()?.viewer?.undo(),
-    redo: () => activeFrame()?.viewer?.redo(),
-    deleteSelected: () => activeFrame()?.viewer?.deleteSelected(),
+    setTool: (tool, shape) => setTool(tool, shape),
+    undo: () => focusView()?.viewer?.undo(),
+    redo: () => focusView()?.viewer?.redo(),
+    deleteSelected: () => focusView()?.viewer?.deleteSelected(),
   });
-  imagePane.append(regionTools.root);
-  syncRegionTools();
-  regionPanelBody = rp.body;
-  regionSaveFrame = rp.frameSelect;
-  const propsBox = el("div", "rp-box");
-  propsBox.append(el("div", "rp-section", "Selected region"));
-  rp.root.append(propsBox);
+  stage.prepend(tools.root);
+  hist = new HistogramPanel(ui.histBox, (lo, hi) => focusView()?.viewer?.setLimits(lo, hi), true);
   regionProps = new RegionProps(propsBox, {
-    viewer: () => activeFrame()?.viewer ?? null,
-    wcs: () => activeFrame()?.wcs ?? null,
-    layerName: (id) => activeFrame()?.regionLayers.find((l) => l.id === id)?.name ?? "no layer",
+    viewer: () => focusView()?.viewer ?? null,
+    wcs: () => focusView()?.wcs ?? null,
+    layerName: (id) => focusView()?.regionLayers.find((l) => l.id === id)?.name ?? "no layer",
     edited: () => renderRegionLayerList(),
   });
+  tabs = new FrameTabs<Frame>(tabsTop, tabsLeft, tabsHost);
+  tabs.setOrientation(getPref("frameTabs"));
+
+  const image = (k: Kind): boolean => k === "image" || k === "composite";
+  const defs: PanelDef<Kind>[] = [
+    { id: "display", title: "Display", body: display.body, applies: (k) => k === "image" },
+    { id: "rgb", title: "RGB composite", body: rgbBody, applies: (k) => k === "composite" },
+    { id: "regions", title: "Regions", body: regionsBody, applies: image },
+    { id: "selection", title: "Selected region", body: propsBox, applies: image },
+    { id: "positions", title: "Positions", body: positions.body, applies: (k) => k === "table" },
+    { id: "find", title: "Find by coordinate", body: find.body, applies: (k) => k === "table" },
+    { id: "export", title: "Export", body: buildExportPanel(), applies: (k) => k === "table" },
+    { id: "info", title: "Info", body: infoBody, applies: () => true },
+  ];
+  docks = new Docks<Kind>({
+    left: dockLeft,
+    right: dockRight,
+    defs,
+    rightHead: ctx,
+    emptyHint: (k) => (k === null ? "Nothing open." : "No panels shown for this pane (Window menu lists them)."),
+    onChange: () => {
+      fillPanels();
+      syncMenu();
+    },
+  });
+
+  document.addEventListener("keydown", onKey);
+  onPrefChange((key) => {
+    if (key !== "frameTabs") return;
+    tabs.setOrientation(getPref("frameTabs"));
+    syncMenu();
+  });
+}
+
+// ---- rendering ----------------------------------------------------------------
+
+function renderAll(): void {
+  tabs.render();
+  renderPanes();
+  renderInspector();
+  syncTools();
+  syncDock();
+  syncMenu();
+}
+
+function renderPanes(): void {
+  const host = ui.panes;
+  if (panes.length === 0) {
+    if (host.childNodes.length !== 1 || host.firstChild !== ui.empty) host.replaceChildren(ui.empty);
+    host.style.gridTemplateColumns = "1fr";
+    host.style.gridTemplateRows = "1fr";
+    return;
+  }
+  // Re-parent only when the order changed (moving a table resets its scroll).
+  const roots = panes.map((p) => p.root);
+  const kids = [...host.children].filter((k) => k !== ui.ghost);
+  if (kids.length !== roots.length || kids.some((k, i) => k !== roots[i])) host.replaceChildren(...roots);
+  const ghost = ghostOn && layout === "grid";
+  if (ghost) host.append(ui.ghost);
+  else ui.ghost.remove();
+  const single = layout === "single";
+  const vis = visiblePanes();
+  const n = Math.max(1, vis.length + (ghost ? 1 : 0));
+  const cols = layout === "side" ? n : layout === "grid" ? Math.ceil(Math.sqrt(n)) : 1;
+  host.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+  host.style.gridTemplateRows = `repeat(${Math.ceil(n / cols)}, minmax(0, 1fr))`;
+  panes.forEach((p, i) => {
+    const on = vis.includes(p);
+    // Single stacks every pane in one cell and hides the others with
+    // visibility, not display: a WebGL canvas taken out of layout is torn
+    // down and flashes white when it comes back (blink, ] / [).
+    p.root.style.gridArea = single ? "1 / 1" : "";
+    p.root.classList.toggle("pane-off", !on);
+    const a = document.activeElement;
+    if (!on && a instanceof HTMLElement && p.root.contains(a)) a.blur();
+    p.root.classList.toggle("focus", panes.length > 1 && layout !== "single" && p === focus);
+    renderPaneBar(p, i);
+    if (on) {
+      const v = paneView(p);
+      if (v) {
+        v.lastShown = ++viewClock;
+        void ensureViewer(v);
+      }
+      if (!p.wasVisible) p.table?.refresh();
+    }
+    p.wasVisible = on;
+  });
+  enforceViewerBudget();
+}
+
+function paneChip(n: number): HTMLElement {
+  const c = el("span", "pchip", String(n));
+  c.title = `Pane ${n}`;
+  return c;
+}
+
+function renderPaneBar(p: Pane, i: number): void {
+  const multi = panes.length > 1;
+  const sig = [i, panes.length, layout === "single", frameName(p.frame), p.hdu, p.part].join("|");
+  if (sig === p.barSig) return;
+  p.barSig = sig;
+  const kids: HTMLElement[] = [];
+  if (multi) kids.push(paneChip(i + 1));
+  const title = el("span", "ptitle");
+  title.append(document.createTextNode(`${frameName(p.frame)} `), el("span", "dim", `· ${partLabel(p.frame, p.hdu, p.part)}`));
+  title.title = frameTip(p.frame);
+  const ic = el("span", "pane-icon");
+  ic.append(icon(kindIcon(p.frame, paneKind(p)), 15));
+  kids.push(ic, title, el("span", "sp"));
+  if (layout === "single" && multi) {
+    panes.forEach((_, j) => {
+      const b = el("button", "pnum" + (j === i ? " on" : ""), String(j + 1));
+      b.title = `Show pane ${j + 1} (] and [ step through them)`;
+      b.addEventListener("mousedown", (e) => e.preventDefault());
+      b.addEventListener("click", () => {
+        stopBlink(false);
+        setFocus(panes[j]);
+      });
+      kids.push(b);
+    });
+  }
+  if (multi) kids.push(iconButton("close", "Close this pane (the frame stays open)", () => closePane(p), "sm", 14));
+  p.bar.replaceChildren(...kids);
+}
+
+/** The inspector follows the focused pane. */
+function renderInspector(): void {
+  const kind = focus ? paneKind(focus) : null;
+  ui.ctx.replaceChildren();
+  if (focus && kind) {
+    const title = el("span", "ptitle");
+    title.append(document.createTextNode(`${frameName(focus.frame)} `), el("span", "dim", `· ${partLabel(focus.frame, focus.hdu, focus.part)}`));
+    ui.ctx.append(icon(kindIcon(focus.frame, kind), 15), title);
+    if (panes.length > 1) ui.ctx.append(paneChip(panes.indexOf(focus) + 1));
+  }
+  ui.ctx.style.display = focus ? "" : "none";
+  docks.render(kind);
+  fillPanels();
+}
+
+/** Fill the panels on screen with the focused pane's state. */
+function fillPanels(): void {
+  syncDisplay();
+  renderRgb();
+  renderRegionLayerList();
+  if (docks.isShown("selection")) regionProps.sync();
+  if (docks.isShown("positions")) void refreshPositions();
+  syncFindPanel();
+  renderInfo();
+}
+
+function showLimits(lo: number, hi: number): void {
+  for (const [inp, v] of [
+    [ui.limLo, lo],
+    [ui.limHi, hi],
+  ] as const) {
+    if (document.activeElement !== inp) inp.value = v.toPrecision(6);
+  }
+}
+
+function showContrastBias(bias: number, contrast: number): void {
+  const isDefault = Math.abs(bias - 0.5) < 1e-3 && Math.abs(contrast - 1) < 1e-3;
+  ui.cbLabel.textContent = `bias ${bias.toFixed(2)} · contrast ${contrast.toFixed(2)}`;
+  ui.cbReset.style.visibility = isDefault ? "hidden" : "";
+}
+
+function drawColorbar(name: string): void {
+  const c = ui.colorbar;
+  const cm = COLORMAPS.find((m) => m.name === name);
+  const ctx = c.getContext("2d");
+  if (!cm || !ctx) return;
+  c.width = 256;
+  c.height = 1;
+  const img = ctx.createImageData(256, 1);
+  for (let i = 0; i < 256; i++) {
+    img.data[4 * i] = cm.rgb[3 * i];
+    img.data[4 * i + 1] = cm.rgb[3 * i + 1];
+    img.data[4 * i + 2] = cm.rgb[3 * i + 2];
+    img.data[4 * i + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+/** Display panel ← the focused image's viewer. */
+function syncDisplay(): void {
+  if (!docks.isShown("display")) return;
+  const view = focusView();
+  const v = view && !view.frame.composite ? view.viewer : null;
+  if (!v) return;
+  ui.colormap.value = v.getColormap();
+  drawColorbar(v.getColormap());
+  ui.stretch.value = v.getStretch();
+  for (const [mode, b] of ui.scaleBtns) b.classList.toggle("on", v.getScaleMode() === mode);
+  const [lo, hi] = v.getLimits();
+  showLimits(lo, hi);
+  hist.setLimits(lo, hi);
+  const cb = v.getContrastBias();
+  showContrastBias(cb.bias, cb.contrast);
+  ensureHistogram();
+}
+
+/** Load histogram counts when the Display panel shows a different image. */
+function ensureHistogram(): void {
+  const view = focusView();
+  if (!docks.isShown("display") || !view || view.frame.composite) return;
+  const key = tableKey(view.frame.file.path, view.hdu);
+  if (histLoadedFor === key) return;
+  histLoadedFor = key;
+  void hist.load(view.frame.file.path, view.hdu, view.viewer?.getLimits());
+}
+
+function renderRgb(): void {
+  const f = focus?.frame;
+  const comp = f?.composite;
+  if (!f || !comp || !docks.isShown("rgb")) return;
+  renderRgbPanel(ui.rgbBody, comp, {
+    changed: (structural) => pushComposite(f, structural),
+    rerender: () => renderRgb(),
+  });
+}
+
+/** Positions panel ← the focused table (its columns, pick and overlay). */
+async function refreshPositions(): Promise<void> {
+  const t = focusTable();
+  if (!t) return;
+  let columns: TableColumn[];
+  try {
+    columns = await columnsOf(t.frame.file.path, t.hdu);
+  } catch {
+    return;
+  }
+  if (focusTable()?.key !== t.key) return; // focus moved meanwhile
+  const opts = (): HTMLOptionElement[] =>
+    columns.map((c) => {
+      const o = el("option", "", c.name);
+      o.value = String(c.index);
+      return o;
+    });
+  ui.posA.replaceChildren(...opts());
+  ui.posB.replaceChildren(...opts());
+  const o = posOverrides.get(t.key);
+  ui.posKind.value = o?.kind ?? "auto";
+  const pc = positionColumns(columns, t.key);
+  const sky = pc.raCol !== null && pc.decCol !== null;
+  const a = sky ? pc.raCol : pc.xCol;
+  const b = sky ? pc.decCol : pc.yCol;
+  if (a !== null) ui.posA.value = String(a);
+  if (b !== null) ui.posB.value = String(b);
+  ui.posA.disabled = !o;
+  ui.posB.disabled = !o;
+  const on = overlay !== null && overlay.frame === t.frame && overlay.hdu === t.hdu;
+  ui.overlayBtn.classList.toggle("on", on);
+  ui.overlayBtn.title = on ? "Stop showing these sources on the images" : "Show this table's sources on every image";
+  ui.overlayBtn.setAttribute("aria-label", ui.overlayBtn.title);
+  ui.overlayStatus.textContent = on
+    ? `${overlay?.total.toLocaleString()} sources shown`
+    : a === null || b === null
+      ? "no position columns found"
+      : "not shown";
+}
+
+/** Positions panel → the focused table's manual position columns. */
+function applyPosOverride(): void {
+  const t = focusTable();
+  if (!t) return;
+  const kind = ui.posKind.value;
+  if (kind === "auto") {
+    posOverrides.delete(t.key);
+  } else if (ui.posA.value !== "" && ui.posB.value !== "") {
+    const a = Number(ui.posA.value);
+    const b = Number(ui.posB.value);
+    posOverrides.set(t.key, kind === "sky" ? { kind: "sky", raCol: a, decCol: b } : { kind: "pixel", xCol: a, yCol: b });
+  }
+  if (overlay && overlay.frame === t.frame && overlay.hdu === t.hdu) void startOverlay(t.frame, t.hdu);
+  void refreshPositions();
+}
+
+function syncFindPanel(): void {
+  for (const [shape, b] of ui.findShapeBtns) b.classList.toggle("on", shape === findShape);
+}
+
+/** Info panel: the focused pane's file and extension. */
+function renderInfo(): void {
+  if (!docks.isShown("info") || !focus) return;
+  const f = focus.frame;
+  const kv = el("div", "kv");
+  const add = (k: string, v: string, cls = ""): void => {
+    const val = el("span", cls, v);
+    val.title = v;
+    kv.append(el("span", "", k), val);
+  };
+  const c = f.composite;
+  if (c) {
+    add("Kind", `RGB composite, ${c.mode === "trilogy" ? "trilogy" : "3-color"}`);
+    add("Bands", c.bands.map((b) => b.label).join(" + "));
+    add("Mixed", `${c.bands.filter((b) => b.include).length} of ${c.bands.length}`);
+    add("Grid", `${c.nx} × ${c.ny}${c.wcs ? ` · ${gridLabel(c)}` : ""}`);
+  } else if (isDerivedPath(f.file.path)) {
+    const h = f.file.hdus[0];
+    add("Kind", "crossmatch result");
+    add("Rows", (h?.nrows ?? 0).toLocaleString());
+    add("Columns", String(h?.ncols ?? 0));
+    add("Saved", "no: in memory; export it to keep it");
+  } else {
+    const h = f.file.hdus[focus.hdu];
+    add("File", f.file.path, "wrap");
+    add("Size", formatBytes(f.file.size));
+    add("HDUs", String(f.file.hdus.length));
+    add("Opened", `in ${f.file.open_ms.toFixed(1)} ms`);
+    if (h) {
+      add("Extension", `${h.index} ${h.name || (h.index === 0 ? "PRIMARY" : "(unnamed)")}`);
+      add("Type", kindLabel(h));
+      add("Data", hduDetail(h));
+    }
+  }
+  ui.infoBody.replaceChildren(kv);
+}
+
+function syncTools(): void {
+  const v = focusView()?.viewer ?? null;
+  tools.sync({
+    tool: regionTool,
+    shape: createShape,
+    enabled: focusView() !== null,
+    canUndo: v?.canUndo() ?? false,
+    canRedo: v?.canRedo() ?? false,
+    hasSelection: v?.hasSelection() ?? false,
+  });
+}
+
+function setTool(tool: RegionTool, shape: CreatableShape | null): void {
+  regionTool = tool;
+  if (shape) createShape = shape;
+  const v = focusView()?.viewer;
+  v?.setCreateShape(createShape);
+  v?.setTool(regionTool);
+  syncTools();
+  syncMenu();
+}
+
+function syncDock(): void {
+  for (const [l, b] of ui.layoutBtns) b.classList.toggle("on", l === layout);
+  ui.blinkBtn.classList.toggle("on", blinkTimer !== undefined);
+  ui.lockBtn.classList.toggle("on", lockMode !== "none");
+  ui.lockBadge.textContent = lockMode === "none" ? "" : lockMode === "wcs" ? "sky" : "px";
+  const tip = `Lock pan and zoom across image panes: off → sky (WCS, north up) → pixel. Now: ${
+    lockMode === "none" ? "off" : lockMode === "wcs" ? "sky" : "pixel"
+  }`;
+  ui.lockBtn.title = tip;
+  ui.lockBtn.setAttribute("aria-label", tip);
+  ui.fitBtn.disabled = focusView() === null;
+  ui.inspectorBtn.classList.toggle("on", inspectorOn);
+  const itip = `${inspectorOn ? "Hide" : "Show"} the inspector (⌥⌘0)`;
+  ui.inspectorBtn.title = itip;
+  ui.inspectorBtn.setAttribute("aria-label", itip);
+  const table = focus !== null && paneKind(focus) === "table";
+  ui.goto.placeholder = table ? "Find rows near  α δ" : "Go to  α δ";
+}
+
+function syncMenu(): void {
+  const t = focusTable();
+  menu?.sync({
+    layout,
+    tabs: getPref("frameTabs"),
+    inspector: inspectorOn,
+    lock: lockMode,
+    tool: regionTool,
+    frame: frames.length > 0,
+    image: focusView() !== null,
+    table: t !== null,
+    panes: panes.length,
+    overlay: overlay !== null && t !== null && overlay.frame === t.frame && overlay.hdu === t.hdu,
+    markers: overlay !== null,
+    hiddenPanels: new Set(docks.panels().filter((p) => p.hidden).map((p) => p.id)),
+  });
+}
+
+function toggleInspector(): void {
+  inspectorOn = !inspectorOn;
+  localStorage.setItem("voyager.inspector", inspectorOn ? "1" : "0");
+  ui.work.classList.toggle("no-inspector", !inspectorOn);
+  syncDock();
+  syncMenu();
+}
+
+// ---- keyboard and menu ----------------------------------------------------------
+
+/** ⌘Z / ⇧⌘Z: a text field's own undo, the focused table's edits, or the
+ *  focused image's region edits. */
+function undoRedo(redo: boolean): void {
+  const a = document.activeElement;
+  if ((a instanceof HTMLInputElement && a.type !== "checkbox" && a.type !== "color") || a instanceof HTMLTextAreaElement) {
+    document.execCommand(redo ? "redo" : "undo");
+    return;
+  }
+  if (focus && paneKind(focus) === "table") {
+    if (!redo) focus.table?.undoEdit();
+    return;
+  }
+  const v = focusView()?.viewer;
+  if (redo) v?.redo();
+  else v?.undo();
+}
+
+const menuHost: AppMenuHost = {
+  preferences: () => prefsPanel.open(),
+  open: () => void openViaDialog(),
+  close: () => closeFocused(),
+  closeFrame: () => {
+    if (focus) void closeFrame(focus.frame);
+  },
+  undo: () => undoRedo(false),
+  redo: () => undoRedo(true),
+  loadRegions: () => void loadRegionsViaDialog(),
+  saveLayer: () => saveActiveLayer(),
+  exportTable: (format) => void exportFocusedTable(format),
+  layout: (l) => setLayout(l),
+  showAllFrames: () => showAllFrames(),
+  openAllExtensions: () => {
+    if (focus) openAll(focus.frame);
+  },
+  fit: () => fitFocused(),
+  tabs: (o) => setChoicePref("frameTabs", o),
+  toggleInspector: () => toggleInspector(),
+  goto: () => {
+    ui.goto.focus();
+    ui.goto.select();
+  },
+  blink: () => toggleBlink(),
+  lock: (m) => setLock(m),
+  cyclePane: (d) => cyclePane(d),
+  newRgb: () => void openRgbDialog(),
+  tool: (t) => setTool(t, null),
+  newLayer: () => newRegionLayer(),
+  deleteRegions: () => focusView()?.viewer?.deleteSelected(),
+  newXmatch: () => void openMatchPanel(),
+  toggleOverlay: () => toggleOverlay(),
+  clearMarkers: () => {
+    clearOverlay();
+    renderInspector();
+    syncMenu();
+  },
+  togglePanel: (id) => docks.setHidden(id, !docks.isHidden(id)),
+  resetPanels: () => docks.reset(),
+};
+
+/** ⌘ shortcuts the page handles itself only if the native menu couldn't be
+ *  installed (otherwise the menu owns them). */
+function menuFallback(e: KeyboardEvent): boolean {
+  const k = e.key.toLowerCase();
+  const map: Record<string, (() => void) | undefined> = {
+    o: menuHost.open,
+    w: e.shiftKey ? menuHost.closeFrame : menuHost.close,
+    ",": menuHost.preferences,
+    s: menuHost.saveLayer,
+    "0": menuHost.fit,
+    "1": () => setLayout("single"),
+    "2": () => setLayout("side"),
+    "3": () => setLayout("stack"),
+    "4": () => setLayout("grid"),
+    g: menuHost.goto,
+    l: menuHost.loadRegions,
+  };
+  const fn = map[k];
+  if (!fn) return false;
+  fn();
+  return true;
+}
+
+function onKey(e: KeyboardEvent): void {
+  const t = document.activeElement;
+  // Swatches, checkboxes and radios keep focus after a click but take no
+  // text, so app shortcuts still apply.
+  const nonText = t instanceof HTMLInputElement && ["color", "checkbox", "radio", "range", "button"].includes(t.type);
+  const typing = (t instanceof HTMLInputElement && !nonText) || t instanceof HTMLSelectElement || t instanceof HTMLTextAreaElement;
+  const mod = e.metaKey || e.ctrlKey;
+  if (!menu && mod && !e.altKey && menuFallback(e)) {
+    e.preventDefault();
+    return;
+  }
+  if (e.key === "Escape") {
+    tabs.hidePopover();
+    for (const id of ["match-panel", "rgb-dialog"]) {
+      const d = document.getElementById(id);
+      if (d && d.style.display !== "none") {
+        d.style.display = "none";
+        return;
+      }
+    }
+    if (pinnedView && pinnedView !== focusView()) pinnedView.viewer?.escape();
+    focusView()?.viewer?.escape();
+    // The table's Esc also works with focus on a panel control.
+    focusTable()?.pane.table?.escape();
+    return;
+  }
+  if (typing) return;
+  if (mod && !e.altKey && e.key.toLowerCase() === "z") {
+    e.preventDefault();
+    undoRedo(e.shiftKey);
+    return;
+  }
+  if (mod || e.altKey) return;
+  if (e.key === "Delete" || e.key === "Backspace") {
+    e.preventDefault();
+    focusView()?.viewer?.deleteSelected();
+  } else if (e.key === "Enter") {
+    focusView()?.viewer?.finishPolygonDraft();
+  } else if (e.key === "]") {
+    e.preventDefault();
+    cyclePane(1);
+  } else if (e.key === "[") {
+    e.preventDefault();
+    cyclePane(-1);
+  } else if (e.key === "b") {
+    toggleBlink();
+  } else if (e.key === "g") {
+    setLayout(layout === "grid" ? "single" : "grid");
+  }
 }
 
 async function init(): Promise<void> {
   buildUi();
-  // Preferences: the native menu item (⌘,) emits an event; the keydown is a
-  // fallback in case the webview sees the shortcut first. While open, the
-  // panel's own capture-phase handler closes it on ⌘, instead.
-  const prefsPanel = new PreferencesPanel(document.body);
-  await onOpenPreferences(() => prefsPanel.open());
-  document.addEventListener("keydown", (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === ",") {
-      e.preventDefault();
-      prefsPanel.open();
-    }
-  });
-  // Live open requests (double-click while the app is already running).
-  await onOpenRequest((path) => void openPath(path));
-  // Files that arrived before this listener existed (launched by double-click),
-  // else whatever the backend already has open (recovers vite hot-reloads).
-  // Multi-frame: open them all as separate frames.
+  prefsPanel = new PreferencesPanel(document.body);
+  try {
+    menu = await AppMenu.install(menuHost, docks.panels());
+  } catch (err) {
+    console.warn("native menu unavailable; the page handles ⌘ shortcuts:", err);
+    menu = null;
+  }
+  renderAll();
+  // Live open requests (double-click while running).
+  await onOpenRequest((paths) => void openPaths(paths));
+  // Files that arrived before the listener (launched by double-click), else
+  // whatever the backend already has open (a dev hot reload).
   const pending = await takePendingOpens();
   const paths = pending.length > 0 ? pending : await listOpenFiles();
-  for (const path of paths) await openPath(path);
+  await openPaths(paths);
 }
 
 window.addEventListener("DOMContentLoaded", () => void init());
