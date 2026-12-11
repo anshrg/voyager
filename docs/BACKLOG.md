@@ -194,6 +194,14 @@ anything. Promote items into a milestone deliberately, not casually.
 - **Old STATE.md sections** describe the pre-redesign shell; prune them once
   the redesign is verified.
 
+- **`voyager` shell command** (user, 2026-12-11: a follow-up to the
+  new-pane open rule). Nothing installs one today. A small shim calling
+  `open -a Voyager "$@"` would reuse the running app (the raw binary starts a
+  second copy: there's no single-instance handling) and arrive as one batch.
+- **Image ▸ Compare** (optional, 2026-12-11): tile the image frames and turn
+  on both locks (sky + display) in one step. Left out to see whether two
+  lock clicks still bother once panes appear on their own.
+
 ## User ideas (add here as they come up)
 
 - ~~**Multi-frame (2026-07-04)**~~ **first cut DONE 2026-07-05**: multiple

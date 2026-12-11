@@ -1515,12 +1515,17 @@ fn looks_like_fits(path: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
-fn dispatch_open(app: &tauri::AppHandle, path: String) {
+/// Open files from one gesture (a Finder multi-open, the command line). They
+/// go to the frontend as one batch, which gives each its own pane.
+fn dispatch_open(app: &tauri::AppHandle, paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
     // Emit for a live frontend; also queue in case it isn't listening yet.
     // The frontend drains the queue exactly once and dedupes.
     let state = app.state::<AppState>();
-    state.pending_opens.lock().unwrap().push(path.clone());
-    let _ = app.emit("voyager://open-request", path);
+    state.pending_opens.lock().unwrap().extend(paths.iter().cloned());
+    let _ = app.emit("voyager://open-request", paths);
 }
 
 // The menu bar is built by the frontend (src/appmenu.ts) with Tauri's JS
@@ -1564,14 +1569,16 @@ pub fn run() {
         ])
         .setup(|app| {
             // Files passed on the command line (dev workflow / Linux later).
-            for arg in std::env::args().skip(1) {
-                if looks_like_fits(&arg) {
-                    let abs = std::fs::canonicalize(&arg)
+            let paths = std::env::args()
+                .skip(1)
+                .filter(|arg| looks_like_fits(arg))
+                .map(|arg| {
+                    std::fs::canonicalize(&arg)
                         .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or(arg);
-                    dispatch_open(app.handle(), abs);
-                }
-            }
+                        .unwrap_or(arg)
+                })
+                .collect();
+            dispatch_open(app.handle(), paths);
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -1581,11 +1588,12 @@ pub fn run() {
             // by Tauri as RunEvent::Opened (both at launch and while running).
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Opened { urls } = event {
-                for url in urls {
-                    if let Ok(path) = url.to_file_path() {
-                        dispatch_open(app, path.to_string_lossy().into_owned());
-                    }
-                }
+                let paths = urls
+                    .iter()
+                    .filter_map(|url| url.to_file_path().ok())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                dispatch_open(app, paths);
             }
             #[cfg(not(target_os = "macos"))]
             let _ = (app, event);

@@ -5,7 +5,7 @@
 > history lives in `git log`. New feature ideas go to `BACKLOG.md`, durable
 > decisions with rationale to `CLAUDE.md`.
 
-## Layout redesign: branch `layout-redesign`, user-verified 2026-12-07, PR from hollisakins:layout-redesign to anshrg/voyager main
+## Layout redesign: branch `layout-redesign`, user-verified 2026-12-07, PR #31 (branch in anshrg/voyager; #32 `match-display` is stacked on it)
 
 Design: the approved prototype (claude.ai artifact UXRp4jgQdJz7bkUAstMXMZ), agreed with Ansh. `src/main.ts` was rewritten. The sections further down that describe the sidebar, frame bar, view switch (Image | Table | Header), Split, ◀ ▶ or the collapsible tool bar describe the **old shell**. Their feature semantics (regions, RGB, linking, tables) still hold; where they place controls, this section wins.
 
@@ -42,6 +42,13 @@ Design: the approved prototype (claude.ai artifact UXRp4jgQdJz7bkUAstMXMZ), agre
   - Side by side and Single: the pane's right 38%.
   - Stacked: its bottom 38%.
   - Grid: a dashed "New pane" slot (`ui.ghost`, `ghostOn`) appears at the end of the grid while the pointer is over the panes, and the new pane is appended there. Inserting mid-grid reflowed every pane after it.
+
+**Opening files** (2026-12-11, awaiting user verification; user decision: opening must never replace what's on screen):
+- **Every opened file gets a new pane** (`openPath` → `addFrame(file, "new")`), as does a crossmatch result. A composite still takes the focused pane. Re-opening an open file focuses its pane (or gives it one).
+- One gesture is one batch: `openPaths(paths)` (dialog, argv, Finder; `dispatch_open` in lib.rs now takes a Vec and emits `voyager://open-request` with `string[]`). Batches run one after another (`openQueue`).
+- Layout: 1 → 2 panes switches Single to Side by side (in `show`); a batch of 3+ new files switches to Grid, unless the user sits in Single with several panes. More than `OPEN_PANES_MAX` (8) new files: the first gets a pane, the rest are tabs only, with a message pointing to ⇧⌘A.
+- **A multi-pane layout fills itself**: `setLayout` to Side / Stacked / Grid with exactly one pane gives the unshown frames panes in tab order (up to 8). With 2+ panes it only rearranges.
+- Clicking a tab is unchanged (focus its pane, else show it in the focused pane).
 
 **Panes and layout**:
 - Layout (Single / Side by side / Stacked / Grid, ⌘1–4) only arranges the open panes. Single shows the focused pane, with pane-number buttons in its head.

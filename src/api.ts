@@ -555,8 +555,9 @@ export function listOpenFiles(): Promise<string[]> {
   return invoke<string[]>("list_open_files");
 }
 
-export function onOpenRequest(handler: (path: string) => void): Promise<UnlistenFn> {
-  return listen<string>("voyager://open-request", (e) => handler(e.payload));
+/** Files to open, one call per gesture (a Finder multi-open is one batch). */
+export function onOpenRequest(handler: (paths: string[]) => void): Promise<UnlistenFn> {
+  return listen<string[]>("voyager://open-request", (e) => handler(e.payload));
 }
 
 /** Pick one or more FITS files (⌘/⇧-click in the dialog for several). */

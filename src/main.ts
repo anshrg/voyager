@@ -194,6 +194,9 @@ const BLINK_MS = 500;
 /** Live Viewers (WebGL contexts) kept for views that aren't on screen;
  *  WebKit caps a page at ~16 contexts. */
 const MAX_LIVE_VIEWERS = 10;
+/** Most panes one gesture makes (a batch open, or a layout filling itself
+ *  from the tabs). Past it, files open as tabs only. */
+const OPEN_PANES_MAX = 8;
 
 // ---- small helpers ----------------------------------------------------------
 
@@ -1143,6 +1146,20 @@ function openAll(f: Frame): void {
   renderAll();
 }
 
+/** A pane for a frame on its current extension (its data, where it has
+ *  any, rather than a bare header). */
+function framePane(f: Frame): Pane {
+  let { hdu, part } = normalize(f, f.hdu, f.part);
+  if (part === "header" && !f.composite) {
+    const d = f.file.hdus.find(hasData);
+    if (d) {
+      hdu = d.index;
+      part = "data";
+    }
+  }
+  return createPane(f, hdu, part);
+}
+
 /** One pane per frame (the tab strip's frames, each on its extension). */
 function showAllFrames(): void {
   stopBlink(false);
@@ -1151,15 +1168,7 @@ function showAllFrames(): void {
   panes.length = 0;
   for (const f of frames) {
     if (f.hiddenBy) continue;
-    let { hdu, part } = normalize(f, f.hdu, f.part);
-    if (part === "header" && !f.composite) {
-      const d = f.file.hdus.find(hasData);
-      if (d) {
-        hdu = d.index;
-        part = "data";
-      }
-    }
-    panes.push(createPane(f, hdu, part));
+    panes.push(framePane(f));
   }
   focus = panes.find((p) => p.frame === cur) ?? panes[0] ?? null;
   layout = panes.length > 1 ? "grid" : "single";
@@ -1199,6 +1208,15 @@ function setLayout(l: PaneLayout): void {
   stopBlink(false);
   layoutBeforeBlink = null;
   layout = l;
+  // A multi-pane layout with one pane would look like nothing happened:
+  // give the frames that aren't on screen their own panes, in tab order.
+  if (l !== "single" && panes.length === 1) {
+    for (const f of frames) {
+      if (panes.length >= OPEN_PANES_MAX) break;
+      if (f.hiddenBy || panes.some((p) => p.frame === f)) continue;
+      panes.push(framePane(f));
+    }
+  }
   renderAll();
 }
 
@@ -1249,34 +1267,79 @@ function fitFocused(): void {
 
 // ---- frames -----------------------------------------------------------------
 
-async function openPath(path: string): Promise<void> {
-  const existing = frames.find((f) => f.file.path === path && !f.composite);
+function frameForPath(path: string): Frame | undefined {
+  return frames.find((f) => f.file.path === path && !f.composite);
+}
+
+/** Open one file in a new pane (`where: "tab"`: as a tab only). A file
+ *  that's already open takes focus instead. True if it opened a new frame. */
+async function openPath(path: string, where: "new" | "tab" = "new"): Promise<boolean> {
+  const existing = frameForPath(path);
   if (existing) {
-    show(existing, existing.hdu, existing.part, "focus");
-    return;
+    const shown = panes.find((p) => p.frame === existing);
+    if (shown) setFocus(shown);
+    else show(existing, existing.hdu, existing.part, "new");
+    return false;
   }
   try {
     const msg = `Opening ${path}…`;
     say(msg);
-    await addFrame(await openFits(path));
+    await addFrame(await openFits(path), where);
     // Keep the message until the new frame's image is on screen.
-    const v = focusView();
+    const v = where === "new" ? focusView() : null;
     const loading = v ? pendingLoads.get(v) : undefined;
     if (loading) await loading;
     if (ui.msg.textContent === msg) say("");
+    return true;
   } catch (err) {
     say(`Failed to open ${path}: ${String(err)}`, true);
+    return false;
+  }
+}
+
+/** Batches open one after another, so two requests for the same file can't
+ *  race past the already-open check. */
+let openQueue: Promise<void> = Promise.resolve();
+
+/** Open files from one gesture (dialog, Finder, command line): each in its
+ *  own pane, so nothing on screen is replaced. Three or more tile as a
+ *  grid; more than OPEN_PANES_MAX open as tabs behind the first. */
+function openPaths(paths: string[]): Promise<void> {
+  openQueue = openQueue.then(() => openBatch(paths));
+  return openQueue;
+}
+
+async function openBatch(paths: string[]): Promise<void> {
+  const uniq = [...new Set(paths)];
+  const fresh = uniq.filter((p) => !frameForPath(p)).length;
+  const tabsOnly = fresh > OPEN_PANES_MAX;
+  // Single with several panes is the user's choice (one at a time): keep it.
+  const keepSingle = layout === "single" && panes.length > 1;
+  let opened = 0;
+  for (const path of uniq) {
+    if (await openPath(path, tabsOnly && opened > 0 ? "tab" : "new")) opened++;
+  }
+  if (tabsOnly && opened > 1) {
+    say(`Opened ${opened} files as tabs. View ▸ Show All Frames as Panes (⇧⌘A) tiles them.`);
+  } else if (opened >= 3 && !keepSingle && layout !== "grid") {
+    layout = "grid";
+    renderAll();
   }
 }
 
 async function openViaDialog(): Promise<void> {
-  for (const path of await pickFitsFiles()) await openPath(path);
+  await openPaths(await pickFitsFiles());
 }
 
 /** Add a frame for an open file (real or derived), or with `rgb` an RGB
- *  composite drawn on that (reference band's) file, and show it in the
- *  focused pane. */
-async function addFrame(file: FileSummary, rgb?: { composite: RgbState<Frame>; hdu: number }): Promise<void> {
+ *  composite drawn on that (reference band's) file. `where`: a new pane
+ *  (opening never replaces what's on screen), the focused pane (a composite
+ *  takes its bands' place), or a tab only. */
+async function addFrame(
+  file: FileSummary,
+  where: "new" | "focus" | "tab",
+  rgb?: { composite: RgbState<Frame>; hdu: number },
+): Promise<void> {
   // JWST-style files have an empty primary: start on the first image with
   // pixels (usually SCI), else the first table, else the primary header.
   const first = file.hdus.find(isViewableImage) ?? file.hdus.find(isTableHdu);
@@ -1291,7 +1354,8 @@ async function addFrame(file: FileSummary, rgb?: { composite: RgbState<Frame>; h
   };
   if (rgb) await carryBandRegions(frame, rgb.composite, rgb.hdu);
   frames.push(frame);
-  show(frame, frame.hdu, frame.part, "focus");
+  if (where === "tab") renderAll();
+  else show(frame, frame.hdu, frame.part, where);
 }
 
 /** Paint the bands' region layers onto a new composite as copies
@@ -1352,7 +1416,7 @@ async function openDerivedFrame(sum: XmatchSummary): Promise<void> {
     nrows: sum.nrows,
     ncols: sum.columns.length,
   };
-  await addFrame({ path: sum.path, size: 0, hdus: [hdu], open_ms: 0 });
+  await addFrame({ path: sum.path, size: 0, hdus: [hdu], open_ms: 0 }, "new");
 }
 
 async function closeFrame(f: Frame): Promise<void> {
@@ -2259,7 +2323,7 @@ async function createComposite(): Promise<void> {
     }
     const state = initialRgbState(bands, ref.nx, ref.ny, ref.wcs);
     must<HTMLElement>("rgb-dialog").style.display = "none";
-    await addFrame(ref.frame.file, { composite: state, hdu: ref.hdu });
+    await addFrame(ref.frame.file, "focus", { composite: state, hdu: ref.hdu });
     const units = distinctUnits(state);
     if (units.length > 1) say(`RGB bands have different units: ${units.join(", ")}`, true);
   } catch (err) {
@@ -3285,12 +3349,12 @@ async function init(): Promise<void> {
   }
   renderAll();
   // Live open requests (double-click while running).
-  await onOpenRequest((path) => void openPath(path));
+  await onOpenRequest((paths) => void openPaths(paths));
   // Files that arrived before the listener (launched by double-click), else
   // whatever the backend already has open (a dev hot reload).
   const pending = await takePendingOpens();
   const paths = pending.length > 0 ? pending : await listOpenFiles();
-  for (const path of paths) await openPath(path);
+  await openPaths(paths);
 }
 
 window.addEventListener("DOMContentLoaded", () => void init());
