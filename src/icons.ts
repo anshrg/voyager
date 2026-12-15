@@ -7,6 +7,15 @@ const PATHS = {
   fit: '<path d="M3.5 14.5 14.5 3.5"/><path d="M9.5 3.5h5v5"/><path d="M8.5 14.5h-5v-5"/>',
   blink: '<path d="M1.5 9s2.8-5 7.5-5 7.5 5 7.5 5-2.8 5-7.5 5-7.5-5-7.5-5z"/><circle cx="9" cy="9" r="2.2"/>',
   lock: '<rect x="3.5" y="8" width="11" height="8" rx="1.5"/><path d="M6 8V5.5a3 3 0 0 1 6 0V8"/>',
+  // The two dock locks: what's locked, drawn big, with a small padlock top
+  // right (the badge — sky/px, S/L/C — sits bottom right). Pan & zoom is a
+  // four-way move arrow; display is a half-filled contrast disc.
+  lockPosition:
+    '<path d="M6.5 6v9M2 10.5h9"/><path d="M5 7.5 6.5 6 8 7.5M5 13.5l1.5 1.5L8 13.5M3.5 9 2 10.5 3.5 12M9.5 9l1.5 1.5L9.5 12"/>' +
+    '<rect x="11.5" y="5" width="5" height="4" rx="1"/><path d="M12.7 5V3.8a1.3 1.3 0 0 1 2.6 0V5"/>',
+  lockDisplay:
+    '<circle cx="6.5" cy="10.5" r="4.5"/><path d="M6.5 6a4.5 4.5 0 0 1 0 9z" fill="currentColor"/>' +
+    '<rect x="11.5" y="5" width="5" height="4" rx="1"/><path d="M12.7 5V3.8a1.3 1.3 0 0 1 2.6 0V5"/>',
   rgb: '<circle cx="9" cy="6.3" r="3.6"/><circle cx="6.4" cy="10.9" r="3.6"/><circle cx="11.6" cy="10.9" r="3.6"/>',
   xmatch: '<circle cx="6.8" cy="9" r="4.3"/><circle cx="11.2" cy="9" r="4.3"/><path d="M9 6.2v5.6"/>',
   // Layouts (how the open panes are arranged)

@@ -12,6 +12,7 @@
 // typing too.
 
 import { CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu } from "@tauri-apps/api/menu";
+import { DISPLAY_PARTS, PART_LABEL, type DisplayPart } from "./displaylock";
 import type { RegionTool } from "./render/viewer";
 
 export type PaneLayout = "single" | "side" | "stack" | "grid";
@@ -22,6 +23,8 @@ export interface MenuState {
   tabs: "top" | "left";
   inspector: boolean;
   lock: Lock;
+  /** Display-lock parts on (scale / limits / colorbar). */
+  displayLocks: ReadonlySet<DisplayPart>;
   tool: RegionTool;
   /** A frame is open. */
   frame: boolean;
@@ -56,6 +59,12 @@ export interface AppMenuHost {
   goto(): void;
   blink(): void;
   lock(m: Lock): void;
+  /** Lock all three display parts, or unlock all if all are on. */
+  displayLockAll(): void;
+  /** Turn one display-lock part on or off. */
+  toggleDisplayLock(part: DisplayPart): void;
+  /** One-shot: copy the focused image's look (all parts if none given). */
+  matchDisplay(parts?: readonly DisplayPart[]): void;
   cyclePane(dir: number): void;
   newRgb(): void;
   tool(t: RegionTool): void;
@@ -180,6 +189,18 @@ export class AppMenu {
         check("Off", () => host.lock("none"), (s) => s.lock === "none"),
         check("Sky (WCS)", () => host.lock("wcs"), (s) => s.lock === "wcs"),
         check("Pixel", () => host.lock("pixel"), (s) => s.lock === "pixel"),
+      ]),
+      sub("Lock Display", [
+        check("Scale, Limits & Colorbar", host.displayLockAll, (s) => s.displayLocks.size === DISPLAY_PARTS.length),
+        sep(),
+        ...DISPLAY_PARTS.map((p) =>
+          check(PART_LABEL[p], () => host.toggleDisplayLock(p), (s) => s.displayLocks.has(p)),
+        ),
+      ]),
+      sub("Match Display", [
+        item("Scale, Limits & Colorbar", () => host.matchDisplay(), { enabled: image }),
+        sep(),
+        ...DISPLAY_PARTS.map((p) => item(PART_LABEL[p], () => host.matchDisplay([p]), { enabled: image })),
       ]),
       sep(),
       item("Next Pane  (])", () => host.cyclePane(1), { enabled: (s) => s.frame }),

@@ -173,6 +173,13 @@ anything. Promote items into a milestone deliberately, not casually.
   style) as an option; current shader follows fitsgl (missing band adds 0,
   so edges dim instead of shifting color).
 
+## From the display lock (2026-12-09, branch `match-display`)
+
+- Warn when a Limits lock or match spans images whose `BUNIT` differs
+  (limits in data units mean nothing across MJy/sr vs counts).
+- DS9's other locks: crosshair, frame, smooth, axes.
+- Display lock for RGB composites (per-band stretch across composites).
+
 ## From the layout redesign (2026-12-06, branch `layout-redesign`)
 
 - **Columns / Rows inspector panels** from the prototype: show/hide and
