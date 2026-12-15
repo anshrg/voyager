@@ -406,48 +406,32 @@ fn get_wcs(
     Ok(wcs::Wcs::from_header(&info.header).map(|w| w.params()))
 }
 
-#[derive(Serialize)]
-struct Histogram {
-    /// Binned range (the requested view, or the data range).
-    lo: f64,
-    hi: f64,
-    counts: Vec<u32>,
-    /// Finite min..max of the sample (the "full" view).
-    data_lo: f64,
-    data_hi: f64,
-}
-
-/// Pixel-distribution histogram over the same spatial sample used for scale
-/// limits. Bins span `range` (a zoomed histogram view) when given, else the
-/// sample's finite min..max.
+/// The histogram's pixel sample: the same ~200k-pixel spatial sample used
+/// for scale limits, finite values only, as little-endian f64s. The panel
+/// bins it itself on every draw (src/render/histbin.ts), so zooming and
+/// panning its axis re-bin live with no further IPC (#35).
 #[tauri::command]
-async fn get_histogram(
+async fn get_hist_sample(
     path: String,
     hdu: usize,
-    bins: usize,
-    range: Option<(f64, f64)>,
     state: State<'_, AppState>,
-) -> Result<Histogram, String> {
+) -> Result<tauri::ipc::Response, String> {
     let file = lookup(&state, &path)?;
     let t0 = Instant::now();
-    let hist = tauri::async_runtime::spawn_blocking(move || -> Result<Histogram, String> {
-        let values = tiles::gather_values(&file, hdu, 200_000).map_err(|e| e.to_string())?;
-        let (data_lo, data_hi) =
-            tiles::zscale::minmax(&values).ok_or_else(|| "image has no finite pixels".to_string())?;
-        let (lo, hi) = match range {
-            Some((a, b)) if a.is_finite() && b.is_finite() && b > a => (a, b),
-            _ => (data_lo, data_hi),
-        };
-        let counts = tiles::histogram(&values, bins, lo, hi);
-        Ok(Histogram { lo, hi, counts, data_lo, data_hi })
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let values = tauri::async_runtime::spawn_blocking(move || tiles::gather_values(&file, hdu, 200_000))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let mut buf = Vec::with_capacity(values.len() * 8);
+    for v in values.iter().filter(|v| v.is_finite()) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
     eprintln!(
-        "[voyager] histogram {bins} bins in {:.1} ms",
+        "[voyager] hist sample {} px in {:.1} ms",
+        buf.len() / 8,
         t0.elapsed().as_secs_f64() * 1e3
     );
-    Ok(hist)
+    Ok(tauri::ipc::Response::new(buf))
 }
 
 /// Everything an RGB composite needs to know about one band, computed once
@@ -1546,7 +1530,7 @@ pub fn run() {
             get_readout,
             resolve_coord,
             get_wcs,
-            get_histogram,
+            get_hist_sample,
             get_band_info,
             load_region_file,
             save_pixel_regions,
