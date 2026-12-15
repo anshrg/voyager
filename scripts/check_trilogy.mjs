@@ -18,7 +18,7 @@ const out = mkdtempSync(join(tmpdir(), "voyager-ts-"));
 try {
   execFileSync(
     join(root, "node_modules/.bin/tsc"),
-    ["src/render/trilogy.ts", "src/render/wcs.ts", "src/render/warp.ts", "--outDir", out, "--module", "es2020",
+    ["src/render/trilogy.ts", "src/render/wcs.ts", "src/render/warp.ts", "src/render/histbin.ts", "--outDir", out, "--module", "es2020",
      "--target", "es2020", "--moduleResolution", "node", "--strict", "--skipLibCheck"],
     { cwd: root, stdio: "inherit" },
   );
@@ -32,6 +32,7 @@ try {
   const T = await import(pathToFileURL(join(out, "render", "trilogy.js")).href);
   const { Wcs } = await import(pathToFileURL(join(out, "render", "wcs.js")).href);
   const W = await import(pathToFileURL(join(out, "render", "warp.js")).href);
+  const H = await import(pathToFileURL(join(out, "render", "histbin.js")).href);
   const exp = JSON.parse(readFileSync(join(root, "fixtures/rgb_expected.json"), "utf8"));
 
   let fails = 0;
@@ -170,6 +171,36 @@ try {
     if (W.gridMapFor(ref, ref) !== W.IDENTITY_MAP) {
       fails++;
       console.error("FAIL warp: same grid should map by identity");
+    }
+  }
+
+  // Histogram binning (#35) vs np.histogram (scripts/gen_hist_fixtures.py).
+  {
+    const hx = JSON.parse(readFileSync(join(root, "fixtures/hist_expected.json"), "utf8"));
+    const vals = new Float64Array(hx.values);
+    checks++;
+    const r = H.finiteRange(vals);
+    if (!r || r[0] !== hx.range[0] || r[1] !== hx.range[1]) {
+      fails++;
+      console.error(`FAIL hist range: got ${r}, want ${hx.range}`);
+    }
+    for (const c of hx.cases) {
+      checks++;
+      const got = Array.from(H.binCounts(vals, c.bins, c.lo, c.hi));
+      const bad = got.findIndex((n, i) => n !== c.counts[i]);
+      if (got.length !== c.counts.length || bad >= 0) {
+        fails++;
+        console.error(`FAIL hist ${c.bins} bins [${c.lo}, ${c.hi}]: bin ${bad} got ${got[bad]}, want ${c.counts[bad]}`);
+      }
+    }
+    // NaN / ±Infinity are ignored, not binned or ranged.
+    checks++;
+    const odd = new Float64Array([NaN, 1, Infinity, 2, -Infinity]);
+    const oc = Array.from(H.binCounts(odd, 2, 1, 2));
+    const or = H.finiteRange(odd);
+    if (oc.join() !== "1,1" || !or || or[0] !== 1 || or[1] !== 2) {
+      fails++;
+      console.error(`FAIL hist non-finite: counts ${oc}, range ${or}`);
     }
   }
 

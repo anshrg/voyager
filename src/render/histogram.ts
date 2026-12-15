@@ -1,5 +1,5 @@
 // Pixel-distribution histogram with draggable scale-limit handles and a
-// zoomable/pannable x-axis (#24). Counts come from the backend (same spatial
+// zoomable/pannable x-axis (#24). The sample comes from the backend (same spatial
 // sample as zscale); dragging a handle only updates shader uniforms via the
 // callback, so it's one frame.
 //
@@ -7,16 +7,19 @@
 // current limits widened by one limit-span each side (clipped to the data),
 // so outliers don't squash the core into a few bins. Wheel zooms about the
 // cursor, dragging the background pans, double-click resets, "full" shows
-// the whole data range. After a zoom/pan settles, the sample is re-binned
-// over just the visible range (BINS real bins across the view). ⌥-drag on a
-// handle moves it at 1/10 speed.
+// the whole data range. The pixel sample is fetched once per image and
+// re-binned over the visible range (BINS real bins across the view) on every
+// draw, so zoom and pan show real bars live (#35); binning ~200k values is
+// well under a millisecond. ⌥-drag on a handle moves it at 1/10 speed.
 
-import { getHistogram, type Histogram } from "../api";
+import { getHistSample } from "../api";
+import { binCounts, finiteRange } from "./histbin";
 
 const BINS = 200;
 const HANDLE_GRAB_PX = 8;
-/** Re-bin this long after the last zoom/pan step. */
-const REBIN_MS = 120;
+/** Samples kept for recently shown images (~1.6 MB each), so switching
+ *  panes back and forth doesn't refetch. */
+const SAMPLE_CACHE = 8;
 /** ⌥-drag speed factor for fine handle placement. */
 const FINE = 0.1;
 
@@ -25,16 +28,17 @@ export class HistogramPanel {
   private readonly canvas: HTMLCanvasElement;
   private readonly onLimits: (lo: number, hi: number) => void;
 
-  /** Current bins (over hist.lo..hist.hi, which may lag the view while a
-   *  re-bin is pending — bars are drawn by value, so that's seamless). */
-  private hist: Histogram | null = null;
+  /** The image's pixel sample (finite values) and its min..max; null while
+   *  loading or for an image with no finite pixels. */
+  private hist: { sample: Float64Array; data_lo: number; data_hi: number } | null = null;
+  /** Samples by "path#hdu", most recently used last. */
+  private readonly samples = new Map<string, Float64Array>();
   private limits: [number, number] = [0, 1];
   /** Visible x range. */
   private view: [number, number] = [0, 1];
   private src: { path: string; hdu: number } | null = null;
-  /** Bumped per request; stale responses are dropped. */
+  /** Bumped per load; stale responses are dropped. */
   private generation = 0;
-  private rebinTimer: number | undefined;
   private drag:
     | { kind: "lo" | "hi"; x0: number; v0: number; fine: boolean }
     | { kind: "pan"; x0: number; view0: [number, number] }
@@ -95,21 +99,37 @@ export class HistogramPanel {
     this.hist = null;
     this.draw();
     try {
-      const h = await getHistogram(path, hdu, BINS);
-      if (gen !== this.generation) return;
-      this.hist = h;
+      const key = `${path}#${hdu}`;
+      let sample = this.samples.get(key);
+      if (!sample) {
+        sample = await getHistSample(path, hdu);
+        if (gen !== this.generation) return;
+      }
+      this.samples.delete(key);
+      this.samples.set(key, sample);
+      for (const k of this.samples.keys()) {
+        if (this.samples.size <= SAMPLE_CACHE) break;
+        this.samples.delete(k);
+      }
+      const range = finiteRange(sample);
+      if (!range) {
+        console.warn(`histogram: ${key} has no finite pixels`);
+        return;
+      }
+      this.hist = { sample, data_lo: range[0], data_hi: range[1] };
       this.view = this.defaultView();
       this.draw();
-      this.rebin(0);
     } catch (err) {
       console.error("histogram failed:", err);
     }
   }
 
+  /** Nothing open: drop the current image and the cached samples. */
   clear(): void {
     this.generation++;
     this.src = null;
     this.hist = null;
+    this.samples.clear();
     this.draw();
   }
 
@@ -136,14 +156,12 @@ export class HistogramPanel {
   private resetView(): void {
     this.view = this.defaultView();
     this.draw();
-    this.rebin(0);
   }
 
   private fullView(): void {
     if (!this.hist) return;
     this.view = [this.hist.data_lo, this.hist.data_hi];
     this.draw();
-    this.rebin(0);
   }
 
   /** Keep the view a sane span inside (a little beyond) the data range. */
@@ -162,27 +180,6 @@ export class HistogramPanel {
     if (a < h.data_lo) [a, b] = [h.data_lo, h.data_lo + (b - a)];
     if (b > h.data_hi) [a, b] = [h.data_hi - (b - a), h.data_hi];
     return [a, b];
-  }
-
-  /** Re-bin the sample over the view after `delay` ms (debounced). */
-  private rebin(delay = REBIN_MS): void {
-    clearTimeout(this.rebinTimer);
-    this.rebinTimer = window.setTimeout(() => void this.fetchView(), delay);
-  }
-
-  private async fetchView(): Promise<void> {
-    const src = this.src;
-    if (!src || !this.hist) return;
-    const gen = ++this.generation;
-    const range: [number, number] = [this.view[0], this.view[1]];
-    try {
-      const h = await getHistogram(src.path, src.hdu, BINS, range);
-      if (gen !== this.generation) return;
-      this.hist = h;
-      this.draw();
-    } catch (err) {
-      console.error("histogram re-bin failed:", err);
-    }
   }
 
   // ---- input --------------------------------------------------------------
@@ -262,7 +259,6 @@ export class HistogramPanel {
       this.draw();
     });
     this.canvas.addEventListener("pointerup", (e) => {
-      if (this.drag?.kind === "pan") this.rebin();
       this.drag = null;
       this.canvas.style.cursor = "grab";
       this.canvas.releasePointerCapture(e.pointerId);
@@ -278,7 +274,6 @@ export class HistogramPanel {
         const [a, b] = this.view;
         this.view = this.clampView([anchor - (anchor - a) * f, anchor + (b - anchor) * f]);
         this.draw();
-        this.rebin();
       },
       { passive: false },
     );
@@ -313,21 +308,15 @@ export class HistogramPanel {
     const labelH = 11 * dpr;
     const plotH = h - labelH;
 
-    // Bars by value (the bins may still span the previous view mid-zoom).
-    const n = hist.counts.length;
-    const bw = (hist.hi - hist.lo) / n;
+    // BINS bins across exactly the view, binned fresh each draw.
+    const counts = binCounts(hist.sample, BINS, va, vb);
     let maxLog = 0;
-    for (let i = 0; i < n; i++) {
-      const x0 = hist.lo + i * bw;
-      if (x0 + bw >= va && x0 <= vb) maxLog = Math.max(maxLog, Math.log1p(hist.counts[i]));
-    }
+    for (const c of counts) maxLog = Math.max(maxLog, Math.log1p(c));
     ctx.fillStyle = "rgba(140, 170, 220, 0.75)";
-    for (let i = 0; i < n; i++) {
-      const x0 = fx(hist.lo + i * bw);
-      const x1 = fx(hist.lo + (i + 1) * bw);
-      if (x1 < 0 || x0 > w) continue;
-      const bh = maxLog > 0 ? (Math.log1p(hist.counts[i]) / maxLog) * (plotH - 4) : 0;
-      ctx.fillRect(x0, plotH - bh, Math.max(1, x1 - x0 - Math.min(1, dpr * 0.5)), bh);
+    const bwPx = w / BINS;
+    for (let i = 0; i < BINS; i++) {
+      const bh = maxLog > 0 ? (Math.log1p(counts[i]) / maxLog) * (plotH - 4) : 0;
+      ctx.fillRect(i * bwPx, plotH - bh, Math.max(1, bwPx - Math.min(1, dpr * 0.5)), bh);
     }
 
     // Shade outside the limits; handles, or edge arrows when off-view.

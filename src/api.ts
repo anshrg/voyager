@@ -182,25 +182,11 @@ export function getBandInfo(path: string, hdu: number, withStats: boolean): Prom
   return invoke<BandInfo>("get_band_info", { path, hdu, withStats });
 }
 
-export interface Histogram {
-  /** Binned range: the requested view, or the data range. */
-  lo: number;
-  hi: number;
-  counts: number[];
-  /** Finite min..max of the sample. */
-  data_lo: number;
-  data_hi: number;
-}
-
-/** Pixel-distribution histogram over the scale-limit spatial sample, binned
- *  over `range` (a zoomed view) or the sample's full min..max. */
-export function getHistogram(
-  path: string,
-  hdu: number,
-  bins: number,
-  range: [number, number] | null = null,
-): Promise<Histogram> {
-  return invoke<Histogram>("get_histogram", { path, hdu, bins, range });
+/** The histogram's pixel sample: ~200k finite pixel values (the scale-limit
+ *  spatial sample), fetched once per image and binned by the panel (#35). */
+export async function getHistSample(path: string, hdu: number): Promise<Float64Array> {
+  const buf = await invoke<ArrayBuffer>("get_hist_sample", { path, hdu });
+  return new Float64Array(buf);
 }
 
 /** A region resolved to image-pixel space by the backend (FITS 0-based

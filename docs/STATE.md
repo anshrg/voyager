@@ -230,8 +230,8 @@ Composites now accept bands on different grids (NIRCam 30 mas + MIRI 60 mas, rot
 - **Histogram** (`src/render/histogram.ts`): the x-axis is a view range independent of the data.
   - It opens on the limits widened by one span each side, clipped to the data range.
   - Wheel zooms about the cursor and dragging the background pans; double-click or "fit" resets, "full" shows the whole data range.
-  - When a zoom or pan settles (debounced 120 ms), it re-bins over the view: `get_histogram(…, range)`, which also returns `data_lo`/`data_hi`. The sub-range binning is numpy-gated (`hist_checks` in expected.json).
-  - ⌥ drags a handle at 1/10 speed. Off-view limits draw as edge arrows.
+  - **Live re-binning (#35, 2026-12-15, awaiting user verification)**: `get_hist_sample` sends the ~200k-pixel sample once per (path, hdu) as raw f64s (`get_histogram` is gone); the panel caches the last 8 samples and bins over the view on every draw with `src/render/histbin.ts` (`binCounts` / `finiteRange`, the same rule as Rust `tiles::histogram`). TS binning is numpy-gated by `fixtures/hist_expected.json` (`scripts/gen_hist_fixtures.py`) in `npm run test:ts`; the Rust `hist_checks` still gate `tiles::histogram`.
+  - ⌥ drags a handle at 1/10 speed. Off-view limits draw as edge arrows. A dragged handle is bounded to the view (#33/#34).
 - **Pinned readout**:
   - A click on empty image in Pan calls `pinAt`: the readout freezes at that pixel with the goto crosshair, and the status text becomes selectable (`.readout.pinned`).
   - Esc → `unpin`.
