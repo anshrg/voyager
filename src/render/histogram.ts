@@ -249,10 +249,14 @@ export class HistogramPanel {
       }
       const v = d.v0 + (px - d.x0) * perPx * (d.fine ? FINE : 1);
       let [lo, hi] = this.limits;
-      // Keep a sliver of span so the shader division stays sane.
+      // Bound the handle to the visible range (#33): dragged past an edge it
+      // pins there instead of leaving the view, where it couldn't be grabbed
+      // again. The sliver of span (applied last, so it wins) keeps the shader
+      // division sane.
       const minSpan = (this.hist.data_hi - this.hist.data_lo) * 1e-9 || 1e-30;
-      if (d.kind === "lo") lo = Math.min(v, hi - minSpan);
-      else hi = Math.max(v, lo + minSpan);
+      const [va, vb] = this.view;
+      if (d.kind === "lo") lo = Math.min(Math.max(v, va), hi - minSpan);
+      else hi = Math.max(Math.min(v, vb), lo + minSpan);
       this.limits = [lo, hi];
       this.onLimits(lo, hi);
       this.draw();
