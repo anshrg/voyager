@@ -97,8 +97,9 @@ export class RegionProps {
   private readonly root: HTMLElement;
   private readonly host: RegionPropsHost;
   private units: Units = "sky";
-  /** Selection/shape/units the current DOM was built for. */
-  private builtKey = "";
+  /** Selection/shape/units the current DOM was built for; null = never
+   *  built (so the first sync shows the hint). */
+  private builtKey: string | null = null;
   /** Value refreshers for the built inputs. */
   private refreshers: (() => void)[] = [];
 

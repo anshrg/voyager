@@ -1,10 +1,12 @@
 // Region layer manager (issue #18): several DS9 region files on one image.
-// A floating panel over the image lists the active frame's layers — each a
+// The inspector's Regions panel lists the focused image's layers — each a
 // loaded .reg file or an "untitled" layer drawn from scratch — with
-// visibility, active (draw-into) marker, color override, save and close.
+// visibility, active (draw-into) marker, color, copy, save and close.
 //
-// State lives on the frame (main.ts owns it); this module renders the panel
-// and reports user intents through a host interface.
+// State lives on the image view (main.ts owns it); this module renders the
+// panel and reports user intents through a host interface.
+
+import { iconButton } from "./icons";
 
 /** One region layer of a frame. Regions themselves live in the frame's
  *  Viewer, tagged with `layer = id`. */
@@ -81,24 +83,21 @@ export function renderRegionLayers(
   const counts = host.counts();
   const colors = host.colors();
   if (layers.length === 0) {
-    root.append(el("div", "rl-empty", "No region layers. Load a .reg file, or turn on Edit and draw."));
+    root.append(el("div", "rl-empty", "No region layers. Load a .reg file, or draw with the Draw tool."));
   }
   for (const l of layers) {
     const row = el("div", "rl-row");
     if (!l.visible) row.classList.add("off");
     if (l.id === active) row.classList.add("active");
 
-    const vis = el("input");
-    vis.type = "checkbox";
-    vis.checked = l.visible;
-    vis.title = l.visible ? "Hide this layer" : "Show this layer";
-    vis.addEventListener("change", () => host.toggleVisible(l.id));
+    const vis = iconButton(l.visible ? "eye" : "eyeOff", l.visible ? "Hide this layer" : "Show this layer", () =>
+      host.toggleVisible(l.id), "sm" + (l.visible ? "" : " off"), 15);
 
     const act = el("input");
     act.type = "radio";
     act.name = "rl-active";
     act.checked = l.id === active;
-    act.title = "Active layer: new regions drawn in Edit mode go here";
+    act.title = "Active layer: new regions you draw go here";
     act.addEventListener("change", () => host.setActive(l.id));
 
     const name = el("span", "rl-name");
@@ -130,27 +129,20 @@ export function renderRegionLayers(
       session = nextPickerSession();
     });
 
-    const copy = el("button", "rl-btn", "⧉");
-    copy.title = "Copy this layer onto other open images (matched on the sky when both have a WCS)";
-    copy.addEventListener("click", (e) => {
+    const copy = iconButton("copy", "Copy this layer onto other open images (matched on the sky when both have a WCS)", (e) => {
       e.stopPropagation();
       openCopyMenu(copy, l.id, host);
-    });
-
-    const save = el("button", "rl-btn", "Save");
-    save.title = "Save this layer as a .reg file (frame from the selector below)";
-    save.addEventListener("click", () => host.save(l.id));
-    const close = el("button", "rl-btn", "×");
-    close.title = "Remove this layer (unsaved edits are lost)";
-    close.addEventListener("click", () => host.close(l.id));
+    }, "sm", 15);
+    const save = iconButton("save", "Save this layer as a .reg file (coordinates from “save as” below)", () => host.save(l.id), "sm", 15);
+    const close = iconButton("close", "Remove this layer (unsaved edits are lost)", () => host.close(l.id), "sm", 15);
 
     row.append(vis, act, name, color, copy, save, close);
     root.append(row);
   }
 }
 
-/** Small popup under a layer's ⧉ button: one entry per other image frame,
- *  plus "All images". Closes on pick or outside click. */
+/** Small popup under a layer's copy button: one entry per other image, plus
+ *  "All images". Closes on pick or outside click. */
 function openCopyMenu(anchor: HTMLElement, id: number, host: RegionPanelHost): void {
   document.querySelector(".rl-copy-menu")?.remove();
   const targets = host.copyTargets();
@@ -158,7 +150,7 @@ function openCopyMenu(anchor: HTMLElement, id: number, host: RegionPanelHost): v
   const head = el("div", "rl-copy-head", "Copy layer to");
   menu.append(head);
   if (targets.length === 0) {
-    menu.append(el("div", "rl-dim", "no other image frames open"));
+    menu.append(el("div", "rl-dim", "no other images open"));
   } else {
     const item = (label: string, keys: number[]): void => {
       const b = el("button", "rl-copy-item", label);
@@ -171,12 +163,10 @@ function openCopyMenu(anchor: HTMLElement, id: number, host: RegionPanelHost): v
     for (const t of targets) item(t.name, [t.key]);
     if (targets.length > 1) item(`All ${targets.length} images`, targets.map((t) => t.key));
   }
-  const panel = anchor.closest(".region-panel") ?? document.body;
-  panel.append(menu);
+  document.body.append(menu);
   const a = anchor.getBoundingClientRect();
-  const p = panel.getBoundingClientRect();
-  menu.style.top = `${a.bottom - p.top + 4}px`;
-  menu.style.right = `${p.right - a.right}px`;
+  menu.style.top = `${a.bottom + 4}px`;
+  menu.style.left = `${Math.max(4, Math.min(a.right - menu.offsetWidth, window.innerWidth - menu.offsetWidth - 4))}px`;
   const close = (e: PointerEvent): void => {
     if (!menu.contains(e.target as Node)) {
       menu.remove();
@@ -186,36 +176,17 @@ function openCopyMenu(anchor: HTMLElement, id: number, host: RegionPanelHost): v
   setTimeout(() => document.addEventListener("pointerdown", close, true));
 }
 
-/** The static panel chrome (title, list body, footer); returns the body to
- *  render layers into plus the save-frame select. */
-export function buildRegionPanel(host: RegionPanelHost, onClose: () => void): {
+/** The Regions panel's content: the layer list and a footer of layer
+ *  actions; returns the list body (render layers into it) and the
+ *  save-frame select. */
+export function buildRegionPanel(host: RegionPanelHost): {
   root: HTMLElement;
   body: HTMLElement;
   frameSelect: HTMLSelectElement;
 } {
   const root = el("div", "region-panel");
-  root.id = "region-panel";
-  root.style.display = "none";
-  const title = el("div", "rl-title");
-  title.append(el("span", "", "Region layers"));
-  const x = el("button", "match-close", "×");
-  x.title = "Close panel";
-  x.addEventListener("click", onClose);
-  title.append(x);
   const body = el("div", "rl-body");
   const foot = el("div", "rl-foot");
-  const load = el("button", "", "Load…");
-  load.title = "Add one or more .reg files as new layers";
-  load.addEventListener("click", () => host.load());
-  const add = el("button", "", "New");
-  add.title = "New empty layer to draw into";
-  add.addEventListener("click", () => host.newLayer());
-  const all = el("button", "", "All");
-  all.title = "Show all layers";
-  all.addEventListener("click", () => host.showAll(true));
-  const none = el("button", "", "None");
-  none.title = "Hide all layers";
-  none.addEventListener("click", () => host.showAll(false));
   const frameSelect = el("select", "control-select");
   for (const f of ["image", "sky"]) {
     const o = el("option", "", f);
@@ -223,7 +194,15 @@ export function buildRegionPanel(host: RegionPanelHost, onClose: () => void): {
     frameSelect.append(o);
   }
   frameSelect.title = "Coordinate frame for saved layers (sky = icrs via the image WCS, image = pixels)";
-  foot.append(load, add, all, none, el("span", "rl-spacer"), el("span", "rl-dim", "save as"), frameSelect);
-  root.append(title, body, foot);
+  foot.append(
+    iconButton("load", "Add one or more .reg files as new layers", () => host.load(), "sm", 15),
+    iconButton("plus", "New empty layer to draw into", () => host.newLayer(), "sm", 15),
+    iconButton("eye", "Show all layers", () => host.showAll(true), "sm", 15),
+    iconButton("eyeOff", "Hide all layers", () => host.showAll(false), "sm", 15),
+    el("span", "rl-spacer"),
+    el("span", "rl-dim", "save as"),
+    frameSelect,
+  );
+  root.append(body, foot);
   return { root, body, frameSelect };
 }

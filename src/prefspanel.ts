@@ -7,7 +7,7 @@
 // sections are listed together under section headings and the sidebar shows
 // per-section match counts.
 
-import { PREF_DEFS, PREF_SECTIONS, getPref, onPrefChange, setPref, type PrefDef, type PrefSection } from "./prefs";
+import { PREF_DEFS, PREF_SECTIONS, getPref, onPrefChange, setChoicePref, setPref, type PrefDef, type PrefSection } from "./prefs";
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
   const e = document.createElement(tag);
@@ -58,8 +58,8 @@ export class PreferencesPanel {
   private section: PrefSection = PREF_SECTIONS[0];
   private opened = false;
   private returnFocus: Element | null = null;
-  /** Switches on screen, so an outside change can update them in place. */
-  private switches: { def: PrefDef; input: HTMLInputElement }[] = [];
+  /** Controls on screen, so an outside change can update them in place. */
+  private controls: { def: PrefDef; sync: () => void }[] = [];
 
   constructor(parent: HTMLElement) {
     this.backdrop = el("div", "prefs-backdrop");
@@ -100,7 +100,7 @@ export class PreferencesPanel {
     window.addEventListener("keydown", (e) => this.onKey(e), true);
     // Keep switches in step if a preference changes elsewhere.
     onPrefChange(() => {
-      for (const { def, input } of this.switches) input.checked = getPref(def.key);
+      for (const c of this.controls) c.sync();
     });
   }
 
@@ -182,7 +182,7 @@ export class PreferencesPanel {
 
     // Content: the chosen section, or every match grouped by section.
     this.content.replaceChildren();
-    this.switches = [];
+    this.controls = [];
     if (!searching) {
       this.content.append(el("h2", "prefs-section-title", this.section));
       for (const d of PREF_DEFS) if (d.section === this.section) this.content.append(this.row(d, []));
@@ -201,7 +201,7 @@ export class PreferencesPanel {
   }
 
   private row(d: PrefDef, ts: string[]): HTMLElement {
-    const row = el("label", "prefs-row");
+    const row = el(d.kind === "toggle" ? "label" : "div", "prefs-row");
     const text = el("div", "prefs-row-text");
     const label = el("div", "prefs-row-label");
     label.append(...highlighted(d.label, ts));
@@ -209,12 +209,36 @@ export class PreferencesPanel {
     help.append(...highlighted(d.help, ts));
     text.append(label, help);
 
+    if (d.kind === "choice") {
+      const seg = el("div", "seg prefs-seg");
+      seg.setAttribute("role", "radiogroup");
+      seg.setAttribute("aria-label", d.label);
+      const btns = d.options.map((o) => {
+        const b = el("button", undefined, o.label);
+        b.setAttribute("role", "radio");
+        b.addEventListener("click", () => setChoicePref(d.key, o.value));
+        seg.append(b);
+        return { b, value: o.value };
+      });
+      const sync = (): void => {
+        for (const { b, value } of btns) {
+          const on = getPref(d.key) === value;
+          b.classList.toggle("on", on);
+          b.setAttribute("aria-checked", String(on));
+        }
+      };
+      sync();
+      this.controls.push({ def: d, sync });
+      row.append(text, seg);
+      return row;
+    }
+    const key = d.key;
     const sw = el("input", "prefs-switch");
     sw.type = "checkbox";
     sw.setAttribute("role", "switch");
-    sw.checked = getPref(d.key);
-    sw.addEventListener("change", () => setPref(d.key, sw.checked));
-    this.switches.push({ def: d, input: sw });
+    sw.checked = getPref(key);
+    sw.addEventListener("change", () => setPref(key, sw.checked));
+    this.controls.push({ def: d, sync: () => (sw.checked = getPref(key)) });
     row.append(text, sw);
     return row;
   }

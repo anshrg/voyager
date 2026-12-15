@@ -94,6 +94,28 @@ interface Chunk {
   index: number[];
 }
 
+/** Per-table layout (order, widths, hidden, sort, filters…) by `path#hdu`,
+ *  shared by every TableView so a table keeps its layout whichever pane
+ *  shows it. */
+const savedStates = new Map<string, TableState>();
+/** Columns to start hidden when a table is first laid out (`presetHidden`). */
+const pendingHiddenCols = new Map<string, Set<number>>();
+
+/** Columns an export of `path#hdu` should write, in on-screen order: the
+ *  visible ones, or (`visibleOnly` false) every column not deleted, hidden
+ *  ones included. Null when the table has no layout yet (= all columns). */
+export function tableExportColumns(path: string, hdu: number, visibleOnly: boolean): number[] | null {
+  const st = savedStates.get(`${path}#${hdu}`);
+  if (!st) return null;
+  return st.order.filter((c) => !st.deleted.has(c) && !(visibleOnly && st.hidden.has(c)));
+}
+
+/** Start a table (not laid out yet) with some columns hidden — e.g. the
+ *  empty side of a one-sided crossmatch join. */
+export function presetHiddenColumns(path: string, hdu: number, cols: number[]): void {
+  pendingHiddenCols.set(`${path}#${hdu}`, new Set(cols));
+}
+
 export class TableView {
   private readonly root: HTMLElement;
   private readonly scroll: HTMLElement;
@@ -116,8 +138,8 @@ export class TableView {
   private hdu = 0;
   private columns: TableColumn[] = [];
   private st: TableState = emptyState();
-  private readonly saved = new Map<string, TableState>();
-  private readonly pendingHidden = new Map<string, Set<number>>();
+  /** Document/window listeners, removed again by `destroy`. */
+  private readonly docListeners: [EventTarget, string, EventListener][] = [];
   private nrows = 0;
   private message = "";
   private gutterW = 40; // row-number gutter width, px
@@ -165,7 +187,7 @@ export class TableView {
       e.stopPropagation();
       this.toggleColumnsMenu();
     });
-    document.addEventListener("pointerdown", (e) => {
+    this.listen(document, "pointerdown", (e) => {
       if (this.colsMenu.style.display !== "none" && !this.colsMenu.contains(e.target as Node) && e.target !== colsBtn) {
         this.colsMenu.style.display = "none";
       }
@@ -230,7 +252,7 @@ export class TableView {
     this.ctxMenu.className = "menu table-ctx-menu";
     this.ctxMenu.style.display = "none";
     document.body.append(this.ctxMenu);
-    document.addEventListener("pointerdown", (e) => {
+    this.listen(document, "pointerdown", (e) => {
       if (!this.ctxMenu.contains(e.target as Node)) this.hideContextMenu();
     });
     this.scroll.addEventListener("scroll", () => {
@@ -238,10 +260,38 @@ export class TableView {
       // The editor floats over its cell; scrolling commits it.
       if (this.editing) void this.finishEdit(true, 0, 0);
     });
-    window.addEventListener("blur", () => this.hideContextMenu());
+    this.listen(window, "blur", () => this.hideContextMenu());
 
     this.root.append(bar, this.scroll);
     container.append(this.root);
+  }
+
+  private listen(target: EventTarget, type: string, fn: (e: Event) => void): void {
+    target.addEventListener(type, fn);
+    this.docListeners.push([target, type, fn]);
+  }
+
+  /** Remove this view (its pane closed or now shows something else). The
+   *  table's layout stays remembered for the next view of it. */
+  destroy(): void {
+    this.generation++;
+    if (this.editing) this.editing.input.remove();
+    this.editing = null;
+    clearTimeout(this.filterTimer);
+    for (const [t, type, fn] of this.docListeners) t.removeEventListener(type, fn);
+    this.docListeners.length = 0;
+    this.ctxMenu.remove();
+    this.root.remove();
+  }
+
+  /** Undo the last edit (Edit ▸ Undo, when the grid itself isn't focused). */
+  undoEdit(): void {
+    void this.undo();
+  }
+
+  /** Give the grid keyboard focus (so arrows/⌘C act on it). */
+  focus(): void {
+    this.scroll.focus({ preventScroll: true });
   }
 
   /** Esc for the table (wired app-wide, so it works with focus on a toolbar
@@ -263,9 +313,7 @@ export class TableView {
    *  or (`visibleOnly` false) every column not deleted, hidden ones
    *  included. Null when this table has no layout yet (= all columns). */
   exportColumns(path: string, hdu: number, visibleOnly: boolean): number[] | null {
-    const st = this.saved.get(`${path}#${hdu}`);
-    if (!st) return null;
-    return st.order.filter((c) => !st.deleted.has(c) && !(visibleOnly && st.hidden.has(c)));
+    return tableExportColumns(path, hdu, visibleOnly);
   }
 
   /** Repaint the visible window — call after the pane becomes visible, since
@@ -277,7 +325,7 @@ export class TableView {
   /** Start a table (not loaded yet) with some columns hidden — e.g. the
    *  empty side of a one-sided crossmatch join. */
   presetHidden(path: string, hdu: number, cols: number[]): void {
-    this.pendingHidden.set(`${path}#${hdu}`, new Set(cols));
+    presetHiddenColumns(path, hdu, cols);
   }
 
   /** Visible column indices in display order. */
@@ -352,15 +400,15 @@ export class TableView {
     this.hideContextMenu();
     this.columns = await tableColumns(path, hdu);
     const key = `${path}#${hdu}`;
-    let st = this.saved.get(key);
+    let st = savedStates.get(key);
     if (!st || st.widths.length !== this.columns.length) {
       st = emptyState();
       st.order = this.columns.map((c) => c.index);
       st.widths = this.columns.map((c) => columnWidth(c));
-      st.hidden = new Set([...(this.pendingHidden.get(key) ?? [])].filter((c) => c < this.columns.length));
+      st.hidden = new Set([...(pendingHiddenCols.get(key) ?? [])].filter((c) => c < this.columns.length));
       if (st.hidden.size >= this.columns.length) st.hidden.clear();
-      this.pendingHidden.delete(key);
-      this.saved.set(key, st);
+      pendingHiddenCols.delete(key);
+      savedStates.set(key, st);
     }
     this.st = st;
     this.colsMenu.style.display = "none";
