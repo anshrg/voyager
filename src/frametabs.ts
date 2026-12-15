@@ -21,10 +21,14 @@ export interface TabItem<F> {
   /** Tooltip: full path, size, HDUs, open time. */
   tip: string;
   icon: IconName;
-  /** The extension the frame is on, e.g. "SCI" or "header · SCI". */
+  /** The extension the frame is on, e.g. "SCI" or "header · SCI"; "" for
+   *  none shown (a composite's icon already says what it is). */
   ext: string;
   /** 1-based numbers of the panes showing this frame (when there are several). */
   panes: number[];
+  /** Some pane shows this frame. Its + (a new pane) only appears when none
+   *  does: a frame shows in one pane at most, so + would only refocus it. */
+  inPane: boolean;
   /** Shown in the focused pane. */
   active: boolean;
   /** A band frame listed under its expanded composite. */
@@ -89,6 +93,14 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: 
 export class FrameTabs<F> {
   private readonly top: HTMLElement;
   private readonly left: HTMLElement;
+  /** The tabs scroll inside these; the RGB / crossmatch buttons stay put
+   *  beside (top) or below (left) them. */
+  private readonly topScroll = el("div", "ftab-scroll htab-scroll");
+  private readonly leftScroll = el("div", "ftab-scroll vtab-scroll");
+  private readonly topTail = el("div", "ftab-tail");
+  private readonly leftFoot = el("div", "vtabs-foot");
+  /** Last active frame, to scroll its tab into view when it changes. */
+  private lastActive: F | null = null;
   private readonly host: FrameTabsHost<F>;
   private readonly pop: HTMLElement;
   private orientation: "top" | "left" = "top";
@@ -103,6 +115,8 @@ export class FrameTabs<F> {
     this.top = top;
     this.left = left;
     this.host = host;
+    top.replaceChildren(this.topScroll, this.topTail);
+    left.replaceChildren(this.leftScroll, this.leftFoot);
     this.pop = el("div", "ext-pop");
     this.pop.style.display = "none";
     this.pop.addEventListener("pointerenter", () => clearTimeout(this.hideTimer));
@@ -132,17 +146,18 @@ export class FrameTabs<F> {
       iconButton("rgb", "New RGB composite from open image frames…", () => this.host.newRgb(), "sm"),
       iconButton("xmatch", "New crossmatch of two open tables…", () => this.host.newXmatch(), "sm"),
     ];
-    if (this.orientation === "top") {
-      const tabs = items.map((it) => this.topTab(it));
-      const tail = el("div", "ftab-tail");
-      tail.append(...derive);
-      this.top.replaceChildren(...tabs, tail);
-      this.top.classList.toggle("empty", items.length === 0);
-    } else {
-      const tabs = items.map((it) => this.leftTab(it));
-      const foot = el("div", "vtabs-foot");
-      foot.append(...derive);
-      this.left.replaceChildren(...tabs, foot);
+    const top = this.orientation === "top";
+    const tabs = items.map((it) => (top ? this.topTab(it) : this.leftTab(it)));
+    (top ? this.topScroll : this.leftScroll).replaceChildren(...tabs);
+    (top ? this.topTail : this.leftFoot).replaceChildren(...derive);
+    this.top.classList.toggle("empty", items.length === 0);
+    // Bring the active tab into view when it changes (a pane focused, a
+    // file opened), not on every render, so a manual scroll stays put.
+    const act = items.find((i) => i.active && !i.nested)?.frame ?? null;
+    if (act !== this.lastActive) {
+      this.lastActive = act;
+      const node = act !== null ? [...this.tabFrames].find(([, f]) => f === act)?.[0] : undefined;
+      node?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
     // An open popover follows the state it describes (or closes if its
     // frame is gone).
@@ -188,7 +203,9 @@ export class FrameTabs<F> {
     return main;
   }
 
-  /** A composite's expand chevron (or nothing), and the + / × buttons. */
+  /** A composite's expand chevron (or nothing), and the + / × buttons. The
+   *  buttons float over the end of the tab on hover (.ftab-btns), so the
+   *  name can use their space the rest of the time. */
   private tabButtons(it: TabItem<F>): { exp: HTMLElement[]; tail: HTMLElement[] } {
     const exp =
       it.expanded === null
@@ -199,29 +216,35 @@ export class FrameTabs<F> {
               this.host.toggleExpand(it.frame);
             }, "sm ftab-exp", 14),
           ];
-    const tail = [
-      iconButton("plus", `Open ${it.name} (${it.ext}) in a new pane`, (e) => {
-        e.stopPropagation();
-        this.hidePopover();
-        this.host.openNew(it.frame);
-      }, "sm ftab-plus", 14),
+    const plus = it.inPane
+      ? []
+      : [
+          iconButton("plus", `Open ${it.name}${it.ext ? ` (${it.ext})` : ""} in a new pane`, (e) => {
+            e.stopPropagation();
+            this.hidePopover();
+            this.host.openNew(it.frame);
+          }, "sm ftab-plus", 14),
+        ];
+    const btns = el("div", "ftab-btns");
+    btns.append(
+      ...plus,
       iconButton("close", it.closeTip, (e) => {
         e.stopPropagation();
         this.hidePopover();
         this.host.close(it.frame);
       }, "sm ftab-close", 14),
-    ];
-    return { exp, tail };
+    );
+    return { exp, tail: [btns] };
   }
 
   private topTab(it: TabItem<F>): HTMLElement {
     const tab = el("div", "ftab htab");
     tab.classList.toggle("active", it.active);
     tab.classList.toggle("nested", it.nested);
-    const name = el("span", "ftab-name", it.name);
-    const ext = el("span", "ftab-ext", it.ext);
+    const inner = [el("span", "ftab-name", it.name)];
+    if (it.ext) inner.push(el("span", "ftab-ext", it.ext));
     const { exp, tail } = this.tabButtons(it);
-    tab.append(...exp, this.tabMain(it, [name, ext]), ...tail);
+    tab.append(...exp, this.tabMain(it, inner), ...tail);
     this.bindTab(tab, it);
     return tab;
   }
@@ -233,7 +256,7 @@ export class FrameTabs<F> {
     const row = el("div", "vtab-row");
     const txt = el("span", "vtab-txt");
     txt.append(el("span", "ftab-name", it.name));
-    if (!it.active) txt.append(el("span", "ftab-ext", it.ext));
+    if (!it.active && it.ext) txt.append(el("span", "ftab-ext", it.ext));
     const { exp, tail } = this.tabButtons(it);
     row.append(...exp, this.tabMain(it, [txt]), ...tail);
     tab.append(row);
@@ -314,6 +337,7 @@ export class FrameTabs<F> {
         }
         if (ghost) ghost.style.transform = `translate(${ev.clientX + 14}px, ${ev.clientY + 12}px)`;
         const strip = vertical ? this.left : this.top;
+        const scroller = vertical ? this.leftScroll : this.topScroll;
         const br = strip.getBoundingClientRect();
         const inStrip = ev.clientX >= br.left && ev.clientX <= br.right && ev.clientY >= br.top && ev.clientY <= br.bottom;
         clearMarks();
@@ -321,11 +345,12 @@ export class FrameTabs<F> {
         onPane = !inStrip && this.host.dragOver(it.frame, ev.clientX, ev.clientY);
         if (!inStrip) return;
         this.host.dragEnd();
+        const sr = scroller.getBoundingClientRect();
         if (vertical) {
-          if (ev.clientY < br.top + 30) strip.scrollTop -= 12;
-          else if (ev.clientY > br.bottom - 30) strip.scrollTop += 12;
-        } else if (ev.clientX < br.left + 30) strip.scrollLeft -= 12;
-        else if (ev.clientX > br.right - 30) strip.scrollLeft += 12;
+          if (ev.clientY < sr.top + 30) scroller.scrollTop -= 12;
+          else if (ev.clientY > sr.bottom - 30) scroller.scrollTop += 12;
+        } else if (ev.clientX < sr.left + 30) scroller.scrollLeft -= 12;
+        else if (ev.clientX > sr.right - 30) scroller.scrollLeft += 12;
         let best = Infinity;
         for (const c of siblings) {
           const r = c.getBoundingClientRect();

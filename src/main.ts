@@ -94,6 +94,9 @@ interface Frame {
    *  composite's only while that is expanded. Kept open — the composite
    *  reads its pixels through it. */
   hiddenBy: Frame | null;
+  /** The image's filter (header, else file name), for its tab name; null
+   *  when unrecognized, and for tables, composites and derived frames. */
+  band: DetectedBand | null;
 }
 
 /** A Viewer's user-visible state, kept across its destroy/rebuild. */
@@ -195,8 +198,10 @@ const BLINK_MS = 500;
  *  WebKit caps a page at ~16 contexts. */
 const MAX_LIVE_VIEWERS = 10;
 /** Most panes one gesture makes (a batch open, or a layout filling itself
- *  from the tabs). Past it, files open as tabs only. */
-const OPEN_PANES_MAX = 8;
+ *  from the tabs): a 4×3 grid. Past it, the rest open as tabs only. Kept
+ *  under WebKit's ~16 WebGL contexts (MAX_LIVE_VIEWERS never retires a view
+ *  that's on screen). */
+const OPEN_PANES_MAX = 12;
 
 // ---- small helpers ----------------------------------------------------------
 
@@ -334,10 +339,16 @@ function busy(host: HTMLElement, label: string): () => void {
 
 // ---- names, labels, kinds ---------------------------------------------------
 
-/** Tab / pane name: "RGB (F115W+F277W+F444W)" for a composite. */
+/** Tab / pane name: "RGB (F115W+F277W+F444W)" for a composite; an image's
+ *  filter ("F444W") when it has one and the Tab names pref is "filter",
+ *  with its file name added when another open file has the same filter. */
 function frameName(f: Frame): string {
   if (f.composite) return `RGB (${f.composite.bands.map((b) => b.label).join("+")})`;
-  return displayName(f.file.path);
+  const file = displayName(f.file.path);
+  const filt = f.band?.filter;
+  if (!filt || getPref("tabNames") !== "filter") return file;
+  const twin = frames.some((g) => g !== f && !g.composite && g.band?.filter === filt);
+  return twin ? `${filt} · ${file.replace(/\.fits?(\.gz|\.fz)?$/i, "")}` : filt;
 }
 
 /** Short extension name: "SCI", "PRIMARY", "HDU 3", "composite", "result". */
@@ -1303,7 +1314,7 @@ let openQueue: Promise<void> = Promise.resolve();
 
 /** Open files from one gesture (dialog, Finder, command line): each in its
  *  own pane, so nothing on screen is replaced. Three or more tile as a
- *  grid; more than OPEN_PANES_MAX open as tabs behind the first. */
+ *  grid; past OPEN_PANES_MAX new panes, the rest open as tabs only. */
 function openPaths(paths: string[]): Promise<void> {
   openQueue = openQueue.then(() => openBatch(paths));
   return openQueue;
@@ -1311,19 +1322,18 @@ function openPaths(paths: string[]): Promise<void> {
 
 async function openBatch(paths: string[]): Promise<void> {
   const uniq = [...new Set(paths)];
-  const fresh = uniq.filter((p) => !frameForPath(p)).length;
-  const tabsOnly = fresh > OPEN_PANES_MAX;
   // Single with several panes is the user's choice (one at a time): keep it.
   const keepSingle = layout === "single" && panes.length > 1;
   let opened = 0;
   for (const path of uniq) {
-    if (await openPath(path, tabsOnly && opened > 0 ? "tab" : "new")) opened++;
+    if (await openPath(path, opened < OPEN_PANES_MAX ? "new" : "tab")) opened++;
   }
-  if (tabsOnly && opened > 1) {
-    say(`Opened ${opened} files as tabs. View ▸ Show All Frames as Panes (⇧⌘A) tiles them.`);
-  } else if (opened >= 3 && !keepSingle && layout !== "grid") {
+  if (opened >= 3 && !keepSingle && layout !== "grid") {
     layout = "grid";
     renderAll();
+  }
+  if (opened > OPEN_PANES_MAX) {
+    say(`Opened ${opened} files: the first ${OPEN_PANES_MAX} in panes, the rest as tabs`);
   }
 }
 
@@ -1344,6 +1354,16 @@ async function addFrame(
   // pixels (usually SCI), else the first table, else the primary header.
   const first = file.hdus.find(isViewableImage) ?? file.hdus.find(isTableHdu);
   const hdu = rgb ? rgb.hdu : first?.index ?? 0;
+  // Header-only band lookup (instant) for the tab name.
+  let band: DetectedBand | null = null;
+  const img = rgb ? undefined : file.hdus.find(isViewableImage);
+  if (img && !isDerivedPath(file.path)) {
+    try {
+      band = (await getBandInfo(file.path, img.index, false)).band;
+    } catch {
+      band = null;
+    }
+  }
   const frame: Frame = {
     file,
     hdu,
@@ -1351,6 +1371,7 @@ async function addFrame(
     views: new Map(),
     composite: rgb?.composite ?? null,
     hiddenBy: null,
+    band,
   };
   if (rgb) await carryBandRegions(frame, rgb.composite, rgb.hdu);
   frames.push(frame);
@@ -1561,8 +1582,16 @@ const tabsHost: FrameTabsHost<Frame> = {
         name: frameName(f),
         tip: frameTip(f),
         icon: kindIcon(f, kindOf(f, n.hdu, n.part)),
-        ext: partLabel(f, n.hdu, n.part),
+        // The extension only when it tells tabs apart: a header, or a file
+        // with several data HDUs. A single-image file's "PRIMARY" and a
+        // composite's "composite" (its RGB icon says it) only cost the name
+        // room.
+        ext:
+          n.part === "header" || (!f.composite && f.file.hdus.filter(hasData).length > 1)
+            ? partLabel(f, n.hdu, n.part)
+            : "",
         panes: panes.length > 1 ? shown : [],
+        inPane: shown.length > 0,
         active: focus?.frame === f,
         nested,
         expanded: f.composite ? f.composite.expanded : null,
@@ -2324,6 +2353,11 @@ async function createComposite(): Promise<void> {
     const state = initialRgbState(bands, ref.nx, ref.ny, ref.wcs);
     must<HTMLElement>("rgb-dialog").style.display = "none";
     await addFrame(ref.frame.file, "focus", { composite: state, hdu: ref.hdu });
+    // The composite stands in for its bands: their panes close (the frames
+    // stay open, folded under the composite's tab, and come back from
+    // there).
+    const comp = frames.find((f) => f.composite === state);
+    if (comp) for (const p of panes.filter((x) => x.frame.hiddenBy === comp)) closePane(p);
     const units = distinctUnits(state);
     if (units.length > 1) say(`RGB bands have different units: ${units.join(", ")}`, true);
   } catch (err) {
@@ -2846,6 +2880,7 @@ function buildUi(): void {
 
   document.addEventListener("keydown", onKey);
   onPrefChange((key) => {
+    if (key === "tabNames") renderAll();
     if (key !== "frameTabs") return;
     tabs.setOrientation(getPref("frameTabs"));
     syncMenu();

@@ -36,7 +36,11 @@ Design: the approved prototype (claude.ai artifact UXRp4jgQdJz7bkUAstMXMZ), agre
 - On a top tab, hovering opens an extension popover; clicking the active tab toggles it. The active left tab lists its extensions inline.
 - Extension rows: click shows the extension in the focused pane, "+" opens a new pane, the header icon shows the header.
 - An "open all" button opens every extension as panes.
-- The RGB and Crossmatch icon buttons sit with the tabs. A composite tab's chevron folds its band frames.
+- The RGB and Crossmatch icon buttons sit with the tabs but outside the scrolling part: the tabs scroll inside `.ftab-scroll` (`.htab-scroll` / `.vtab-scroll`), the buttons stay fixed (user request, 2026-12-15). The active tab scrolls into view when the active frame changes. A composite tab's chevron folds its band frames.
+- **Tab names** (pref `tabNames`, Preferences ▸ Layout, default "filter"): an image's tab shows its filter (`Frame.band`, from `get_band_info` without stats at open: FILTER/PUPIL etc., else a filename token). Two open files with the same filter show `F444W · <file stem>`. "file" restores file names; tooltips keep the full path. `frameName` is used everywhere (pane heads, dialogs), so it applies there too. A tab shows its extension label only for a header or a file with several data HDUs (not a single image's "PRIMARY", nor a composite's). `.ftab-name` has `min-width: 7ch` (a full "F2100W" at the 120 px minimum tab width) and the extension label shrinks first.
+- Tab + / × float over the end of the tab (`.ftab-btns`, absolutely positioned, gradient into `--tab-bg`) and show only on hover or keyboard focus; the name uses their space otherwise (user request, 2026-12-15).
+- A tab's "+" only shows when no pane shows that frame (`TabItem.inPane`); otherwise it could only refocus the existing pane, which looked like a dead button.
+- **Creating a composite closes its bands' panes** (the frames stay open, folded under the composite tab; expand the chevron and click a band, or its +, to bring it back).
 - Drag along the strip to reorder. Drag onto a pane to show it there ("Show here").
 - Where a new pane comes from depends on the layout (`dropTargetAt`):
   - Side by side and Single: the pane's right 38%.
@@ -46,7 +50,7 @@ Design: the approved prototype (claude.ai artifact UXRp4jgQdJz7bkUAstMXMZ), agre
 **Opening files** (2026-12-11, awaiting user verification; user decision: opening must never replace what's on screen):
 - **Every opened file gets a new pane** (`openPath` → `addFrame(file, "new")`), as does a crossmatch result. A composite still takes the focused pane. Re-opening an open file focuses its pane (or gives it one).
 - One gesture is one batch: `openPaths(paths)` (dialog, argv, Finder; `dispatch_open` in lib.rs now takes a Vec and emits `voyager://open-request` with `string[]`). Batches run one after another (`openQueue`).
-- Layout: 1 → 2 panes switches Single to Side by side (in `show`); a batch of 3+ new files switches to Grid, unless the user sits in Single with several panes. More than `OPEN_PANES_MAX` (8) new files: the first gets a pane, the rest are tabs only, with a message pointing to ⇧⌘A.
+- Layout: 1 → 2 panes switches Single to Side by side (in `show`); a batch of 3+ new files switches to Grid, unless the user sits in Single with several panes. The first `OPEN_PANES_MAX` (12, a 4×3 grid) new files get panes; past that the rest are tabs only, with a message. (It was 8 with only the first getting a pane: the user's 9-filter open didn't tile, 2026-12-15.)
 - **A multi-pane layout fills itself**: `setLayout` to Side / Stacked / Grid with exactly one pane gives the unshown frames panes in tab order (up to 8). With 2+ panes it only rearranges.
 - Clicking a tab is unchanged (focus its pane, else show it in the focused pane).
 

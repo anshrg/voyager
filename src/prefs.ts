@@ -15,6 +15,9 @@ export interface Prefs {
   /** Frame tabs across the top of the panes, or down the left with the
    *  active file's extensions listed under its tab. */
   frameTabs: "top" | "left";
+  /** Name an image's tab by its filter (from FILTER/PUPIL etc., else a
+   *  filter token in the filename) or always by its file name. */
+  tabNames: "filter" | "file";
 }
 
 export type PrefKey = keyof Prefs;
@@ -56,6 +59,21 @@ export const PREF_DEFS: readonly PrefDef[] = [
     keywords: ["tabs", "vertical", "horizontal", "sidebar", "frames", "files", "extensions", "hdu"],
   },
   {
+    key: "tabNames",
+    kind: "choice",
+    section: "Layout",
+    label: "Tab names",
+    help:
+      "Filter: an image's tab shows its filter (e.g. F444W) when the header or the file name identifies one; " +
+      "two open files with the same filter add their file names. File: always the file name. " +
+      "The tooltip always has the full path.",
+    options: [
+      { value: "filter", label: "Filter" },
+      { value: "file", label: "File" },
+    ],
+    keywords: ["tabs", "names", "titles", "band", "filter", "filename", "jwst", "hst", "nircam", "miri"],
+  },
+  {
     key: "zoomToCursor",
     kind: "toggle",
     section: "Navigation",
@@ -68,7 +86,7 @@ export const PREF_DEFS: readonly PrefDef[] = [
 ];
 
 const KEY = "voyager.prefs";
-const DEFAULTS: Prefs = { zoomToCursor: false, frameTabs: "top" };
+const DEFAULTS: Prefs = { zoomToCursor: false, frameTabs: "top", tabNames: "filter" };
 
 function load(): Prefs {
   const out: Prefs = { ...DEFAULTS };
@@ -80,6 +98,7 @@ function load(): Prefs {
         const p = parsed as Partial<Record<PrefKey, unknown>>;
         if (typeof p.zoomToCursor === "boolean") out.zoomToCursor = p.zoomToCursor;
         if (p.frameTabs === "top" || p.frameTabs === "left") out.frameTabs = p.frameTabs;
+        if (p.tabNames === "filter" || p.tabNames === "file") out.tabNames = p.tabNames;
       }
     }
   } catch {

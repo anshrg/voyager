@@ -1989,14 +1989,21 @@ body,
   flex: none;
 }
 
+/* The name keeps room for at least a MIRI-length filter ("F2100W", ~7ch)
+   before anything else gives way; the extension label shrinks first. */
 .ftab-name {
+  flex: 0 1 auto;
+  min-width: 7ch;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .ftab-ext {
-  flex: none;
+  flex: 0 100 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--fg-dim);
   font-size: 11px;
   white-space: nowrap;
@@ -2017,32 +2024,59 @@ body,
   font-weight: 700;
 }
 
+/* The strip doesn't scroll; its tabs do (.ftab-scroll), so the RGB /
+   crossmatch buttons stay fixed beside them however many tabs are open. */
 .htabs {
   flex: none;
   display: flex;
-  align-items: flex-end;
-  gap: 4px;
+  align-items: stretch;
   padding: 6px 10px 0;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
+  overflow: hidden;
   white-space: nowrap;
 }
 
-.htabs::-webkit-scrollbar {
+.ftab-scroll {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  scrollbar-width: none;
+}
+
+.ftab-scroll::-webkit-scrollbar {
   display: none;
 }
 
+/* Shrinks only once the tabs overflow, so the buttons follow the last tab
+   until then. The -1px reaches over the strip's bottom border, which the
+   active tab covers. */
+.htab-scroll {
+  flex: 0 1 auto;
+  align-items: flex-end;
+  gap: 4px;
+  margin-bottom: -1px;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.vtab-scroll {
+  flex: 0 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
 .htab {
+  --tab-bg: var(--bg);
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 2px;
   flex: 0 1 auto;
   min-width: 120px;
   max-width: 280px;
-  margin-bottom: -1px;
   padding: 0 3px 0 0;
   border: 1px solid var(--border);
   border-bottom: none;
@@ -2056,6 +2090,7 @@ body,
 }
 
 .htab.active {
+  --tab-bg: var(--bg-hover);
   background: var(--bg-hover);
   color: var(--fg);
   border-color: var(--accent);
@@ -2071,21 +2106,27 @@ body,
   margin-left: 3px;
 }
 
-.htab .ftab-plus,
-.htab .ftab-close,
-.vtab .ftab-plus,
-.vtab .ftab-close {
+/* + and × float over the end of the tab, only on hover (or keyboard
+   focus), fading the name out under them; otherwise the name uses the
+   space. */
+.ftab-btns {
+  position: absolute;
+  top: 50%;
+  right: 2px;
+  display: flex;
+  align-items: center;
+  padding-left: 16px;
+  transform: translateY(-50%);
+  background: linear-gradient(to right, transparent, var(--tab-bg) 14px);
   opacity: 0;
+  pointer-events: none;
 }
 
-.htab:hover .ftab-plus,
-.htab:hover .ftab-close,
-.htab.active .ftab-close,
-.vtab:hover .ftab-plus,
-.vtab:hover .ftab-close,
-.vtab.active .ftab-close,
-.ftab .ib:focus-visible {
+.htab:hover .ftab-btns,
+.vtab-row:hover .ftab-btns,
+.ftab-btns:focus-within {
   opacity: 1;
+  pointer-events: auto;
 }
 
 .htab.drop-before {
@@ -2097,6 +2138,7 @@ body,
 }
 
 .ftab-tail {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 2px;
@@ -2109,18 +2151,19 @@ body,
   width: 250px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
   padding: 8px 0;
   background: var(--bg-panel);
   border-right: 1px solid var(--border);
-  overflow-y: auto;
+  overflow: hidden;
 }
 
 .vtab {
+  --tab-bg: var(--bg-panel);
   border-left: 3px solid transparent;
 }
 
 .vtab.active {
+  --tab-bg: var(--bg-hover);
   border-left-color: var(--accent);
   background: var(--bg-hover);
 }
@@ -2139,6 +2182,7 @@ body,
 }
 
 .vtab-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 2px;
@@ -2166,6 +2210,7 @@ body,
 }
 
 .vtabs-foot {
+  flex: none;
   display: flex;
   gap: 4px;
   padding: 8px 10px;
